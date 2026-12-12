@@ -593,6 +593,12 @@ __aicore__ inline void Gmm1Aiv1EpilogueTileA8W4(ActivationQuantOp& activationQua
 #else
     activationQuantOp(epilogueShape, epilogueOffset);
 #endif
+#ifdef DEEPEP_EP32_NATIVE
+    if (gmmAddrInfo.activationToGmm2Flag && mLoc == 0U && nLoc < 1024U) {
+        if (nLoc < 512U) AscendC::AtomicAdd(gmmAddrInfo.activationToGmm2Flag + 2, 1);
+        AscendC::AtomicAdd(gmmAddrInfo.activationToGmm2Flag + 1, 1);
+    }
+#endif
     NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo.activationToGmm2Flag, mLoc / L1_TILE_M_256);
     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
     AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
@@ -1098,6 +1104,12 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
     constexpr uint32_t outputElementsPerByte = PackedElementTraits<ActivationOutType>::ELEMENTS_PER_BYTE;
     int64_t n = Get<N_VALUE>(state.problemShape);
     int64_t k = Get<K_VALUE>(state.problemShape);
+#ifdef DEEPEP_EP32_NATIVE
+    gmmAddrInfo.expert = state.expertIdx;
+#ifdef DEEPEP_EP32_N256
+    gmmAddrInfo.panel = weights.panels ? weights.panels + state.expertIdx * 573504U : nullptr;
+#endif
+#endif
     int64_t expertOffset = state.expertIdx;
     int64_t globalTokenStartIndex = state.globalTokenStartIndex + rowOffsetInExpert;
     uint32_t expertMGroupOffset = rowOffsetInExpert / L1_TILE_M_256;

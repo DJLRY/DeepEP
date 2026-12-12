@@ -24,7 +24,9 @@ namespace MegaMoeEntry {
 // Runtime argument block of the SuperKernel sub-entry. One field per explicit
 // kernel parameter and in the same order, so the bind record and the ordinary
 // launch share one ABI.
-#ifdef DEEPEP_MEGAMOE_ROCE
+#ifdef DEEPEP_EP32_NATIVE
+static_assert(sizeof(MegaMoeTilingData) == 376U);
+#elif defined(DEEPEP_MEGAMOE_ROCE)
 static_assert(sizeof(MegaMoeTilingData) == 368U);
 #else
 static_assert(sizeof(MegaMoeTilingData) == 224U);

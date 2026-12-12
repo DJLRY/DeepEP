@@ -81,7 +81,7 @@ void SetSendMaskConfigs(MegaMoeTilingData& t, uint32_t ub)
 
 MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t topk, int64_t local_experts,
                              int64_t world, int64_t max_tokens, int64_t max_recv, bool is_a8w4, int64_t shared_experts,
-                             int64_t ranks_per_node, const megamoe::PlatformInfo& p)
+                             int64_t ranks_per_node, const megamoe::PlatformInfo& p, bool native = false)
 {
     MegaMoeTilingData t{};
     t.moeExpertPerRank = static_cast<uint32_t>(local_experts);
@@ -114,10 +114,11 @@ MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t 
 #endif
     const uint32_t packets = MegaMoeImpl::DispatchPacketCount(AlignUp(t.h, 256U) + AlignUp(CeilDiv(t.h, 32U), 32U));
     t.sharedExpertNum = static_cast<uint32_t>(shared_experts);
-    const bool bf16Shape = MegaMoeImpl::SupportsBf16Decode(&t);
-    const uint32_t stripe = (MegaMoeImpl::UseRouteAllGather(&t) || bf16Shape)
-                                ? static_cast<uint32_t>(4U * MegaMoeImpl::CalcRailTopkIdsSlotDataBytes(t.bs, t.topK))
-                                : 0U;
+    t.sharedFp8 = t.bf16Decode = native;  // Reuse the routed decode pipeline and its UB credits.
+    const bool bf16Shape = native || MegaMoeImpl::SupportsBf16Decode(&t);
+    const uint32_t recordBytes = MegaMoeImpl::CalcRailTopkIdsSlotDataBytes(t.bs, t.topK);
+    const uint32_t stripe = native ? std::max(5632U, recordBytes)
+                                   : (MegaMoeImpl::UseRouteAllGather(&t) || bf16Shape) ? 4U * recordBytes : 0U;
     // The row probe reserves at least eight 32-byte trailers plus its 32-byte result. Between slices
     // the gateway helper uses eight lane trailers and the next 32-byte line for its broadcast.
     const uint32_t probeBytes = (MegaMoeImpl::DISPATCH_PROBE_ROWS * packets + 1U) * 32U;
@@ -131,7 +132,8 @@ MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t 
     TORCH_CHECK(!hierarchical || p.ub > reserved, "Not enough UB for RoCE and Dispatch probes");
     TORCH_CHECK(!hierarchical || packets * 512U <= 2U * t.h, "packet staging exceeds retired BF16 input");
     const uint32_t stage_ub = hierarchical ? p.ub - reserved : p.ub;
-    TORCH_CHECK(!hierarchical || stage_ub >= MegaMoeImpl::CalcGatewayCombineReduceUbBytes(&t),
+    TORCH_CHECK(!hierarchical || (native ? std::min(stage_ub, 128U * 1024U) : stage_ub) >=
+                                     MegaMoeImpl::CalcGatewayCombineReduceUbBytes(&t, native),
                 "Not enough UB for gateway readiness and FP32 reduction");
     t.roceScratchUbOffset = hierarchical ? stage_ub + (splitStripe ? stripe : 0U) : 0U;
     t.routeStripeUbOffset = splitStripe ? stage_ub : t.roceScratchUbOffset + MegaMoeImpl::HIERARCHICAL_ROCE_UB_BYTES;
@@ -149,8 +151,9 @@ MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t 
     t.dispatchBufferConfig = megamoe::DispatchConfig(t.numMaxTokensPerRank, t.epWorldSize, t.moeExpertPerRank,
                                                     DispatchCopyBytes(t), dispatchUb, minRouteItems);
     SetSendMaskConfigs(t, stage_ub);
-    SetUnpermuteConfigs(t, MegaMoeImpl::UnpermuteJobCount(&t), stage_ub);
-    if (MegaMoeImpl::UseSharedRouteTable(&t) || bf16Shape) {
+    SetUnpermuteConfigs(t, native ? t.blockAivNum : MegaMoeImpl::UnpermuteJobCount(&t), stage_ub);
+    if (native) t.unpermuteFullTokenChunkCoreCount = t.blockAivNum;
+    if (!native && (MegaMoeImpl::UseSharedRouteTable(&t) || bf16Shape)) {
         const uint64_t record = MegaMoeImpl::CalcRailTopkIdsSlotDataBytes(t.bs, t.topK);
         const uint64_t table = AlignUp<uint64_t>(32ULL * t.moeExpertPerRank * 4U, 256U);
         const uint64_t masks = 2U * AlignUp<uint64_t>(t.bs, 8U) + 8U;
@@ -179,16 +182,56 @@ int64_t WorkspaceBytes(MegaMoeTilingData t, uint32_t system_bytes)
 
 // The first launch allocates the largest requirement registered by the root and its views.
 struct LocalScratch {
+    uint64_t address = 0;
+    int64_t capacity = 0, nativeBytes = 0, tokens = 0;
+    bool main = false, launched = false;
     int64_t bytes = 0;
     uint64_t domains = 0;
     torch::Tensor storage;
 };
 
+int64_t native_bytes(int64_t tokens, int64_t experts, int64_t topk, int64_t h, int64_t intermediate, int64_t shared)
+{
+    if (h != 5120 || intermediate != 2304 || shared != 1 || tokens < 1 || tokens > 256 ||
+        !((experts == 13 && topk == 6) || (experts == 4 && topk == 3))) return 0;
+    const auto p = GetPlatformInfo();
+    if (p.aic != 28 || p.aiv != 56) return 0;
+    MegaMoeArenaOffsets unused{};
+    return MegaMoeImpl::NativeArena(tokens, true, unused) +
+           (experts == 13 ? MegaMoeImpl::NativeArena(tokens, false, unused) : 0);
+}
+
+void benchmark_gate(torch::Tensor ticks)
+{
+    CheckTensor(ticks, 1, "EP32 gate");
+    const auto stream = c10_npu::getCurrentNPUStream();
+    TORCH_CHECK(ticks.get_device() == stream.device_index() && ticks.scalar_type() == torch::kInt64 &&
+                    ticks.numel() == 2, "Expected two int64 clock values on the current NPU");
+    megamoe::gate_ep32_jit(GetPlatformInfo().ub, stream.stream(), ticks.data_ptr<int64_t>());
+}
+
+void Plan::reference_only()
+{
+    TORCH_CHECK(variant_.empty(), "Select reference EP32 before warmup");
+    native_.clear();
+}
+
+void Plan::drain()
+{
+    if (scratch_->launched)
+        megamoe::drain_ep32_jit(platform_.ub, c10_npu::getCurrentNPUStream().stream(), peer_);
+}
+
+void Plan::clear()
+{
+    ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(reinterpret_cast<void*>(scratch_->address), scratch_->capacity, 0, scratch_->capacity));
+}
+
 Plan::~Plan() = default;
 uint32_t Plan::effective_wave() const { return tiling_storage_->mGroupsPerWave; }
 bool Plan::bf16_decode_active(uint32_t bs) const
 {
-    return tiling_storage_->bf16Decode && (bs == 0U || bs == tiling_storage_->bs);
+    return variant_ == "mega_moe_ep32" && tiling_storage_->bf16Decode && (bs == 0U || bs == tiling_storage_->bs);
 }
 
 Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
@@ -203,17 +246,46 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     tiling_ = MakeTiling(example.size(0), example.size(1), intermediate * 2, topk, experts, world, max_tokens, 0,
                          true, shared_experts, ranks_per_node, platform_);
     default_wave_ = tiling_.mGroupsPerWave;
+    scratch_ = base ? base->scratch_ : std::make_shared<LocalScratch>();
+    const auto eligible = native_bytes(max_tokens, experts, topk, example.size(1), intermediate, shared_experts);
+    if (!base) {
+        scratch_->address = symmetric_address;
+        scratch_->capacity = symmetric_bytes;
+        scratch_->nativeBytes = eligible;
+        scratch_->main = experts == 13;
+        scratch_->tokens = max_tokens;
+    }
+    symmetric_bytes -= scratch_->nativeBytes;
+    const bool native = eligible && scratch_->nativeBytes && (experts == 4 || scratch_->main);
+    TORCH_CHECK(!native || max_tokens <= scratch_->tokens, "Native EP32 view exceeds root token capacity");
     int64_t controls, payload;
     MegaMoeImpl::LayoutArena(world, experts, max_tokens, topk, example.size(1), ranks_per_node, domain,
                              private_offset, symmetric_bytes, tiling_.arena, controls, payload);
     TORCH_CHECK(domain < 64 && private_offset >= 0 && private_offset % 512 == 0 &&
                 private_offset + controls <= symmetric_bytes - payload, "Invalid EP32 view allocation");
     static_assert(sizeof(Ep32TilingData) == 368, "MegaMoE tiling ABI changed");
+    regular_ = std::make_unique<Ep32TilingData>(tiling_);
     workspace_bytes_ = 0;
-    auto candidate = tiling_;
-    for (candidate.bs = 1; candidate.bs <= max_tokens; ++candidate.bs)
+    uint64_t native_address = symmetric_address + symmetric_bytes;
+    MegaMoeArenaOffsets arena{};
+    if (native) {
+        if (experts == 4 && scratch_->main)
+            native_address += MegaMoeImpl::NativeArena(scratch_->tokens, false, arena);
+        MegaMoeImpl::NativeArena(scratch_->tokens, experts == 4, arena);
+        native_.resize(max_tokens + 1);
+    }
+    for (int64_t bs = 1; bs <= max_tokens; ++bs) {
+        auto candidate = tiling_;
+        candidate.bs = bs;
         workspace_bytes_ = std::max(workspace_bytes_, WorkspaceBytes(candidate, platform_.system_workspace));
-    scratch_ = base ? base->scratch_ : std::make_shared<LocalScratch>();
+        if (!native) continue;
+        auto& t = native_[bs];
+        t = MakeTiling(bs, example.size(1), intermediate * 2, topk, experts, world, scratch_->tokens,
+                       0, true, shared_experts, ranks_per_node, platform_, true);
+        t.arena = arena;
+        t.mGroupsPerWave = 5;
+        workspace_bytes_ = std::max(workspace_bytes_, WorkspaceBytes(t, platform_.system_workspace));
+    }
     scratch_->bytes = std::max(scratch_->bytes, workspace_bytes_);
     if (base) {
         // All ranks have drained the shared stream. Reused flags or packet trailers must
@@ -227,34 +299,40 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     }
     scratch_->domains |= uint64_t{1} << domain;
     symmetric_address += private_offset;
-    context_ = torch::empty({static_cast<int64_t>(sizeof(Mc2Aclnn::Mc2MoeContext))}, example.options().dtype(torch::kUInt8));
+    auto prepare_context = [&](uint64_t address_base) {
+        auto tensor = torch::empty({static_cast<int64_t>(sizeof(Mc2Aclnn::Mc2MoeContext))}, example.options().dtype(torch::kUInt8));
 
-    // peer 地址和 context 只在准备阶段解析，不在每次 forward 中重新分配、同步拷贝。
-    Mc2Aclnn::Mc2MoeContext context{};
-    const int rank = aclshmem_my_pe();
-    TORCH_CHECK(rank >= 0 && rank < world && world <= Mc2Aclnn::HCCL_MAX_RANK_SIZE, "Invalid SHMEM rank/world: ", rank,
-                "/", world);
-    context.epRankId = static_cast<uint32_t>(rank);
-    context.rankSizePerServer = static_cast<uint32_t>(world);
-    for (int64_t peer = 0; peer < world; ++peer) {
-        if (MegaMoeImpl::UseHierarchicalRoce(&tiling_) &&
-            MegaMoeImpl::HierarchicalHost(static_cast<uint32_t>(peer)) !=
-                MegaMoeImpl::HierarchicalHost(static_cast<uint32_t>(rank))) {
-            // Cross-host operations use the local symmetric address plus PE, never
-            // an address from the MTE peer table. Keep these entries deliberately null.
-            continue;
+        // peer 地址和 context 只在准备阶段解析，不在每次 forward 中重新分配、同步拷贝。
+        Mc2Aclnn::Mc2MoeContext context{};
+        const int rank = aclshmem_my_pe();
+        TORCH_CHECK(rank >= 0 && rank < world && world <= Mc2Aclnn::HCCL_MAX_RANK_SIZE, "Invalid SHMEM rank/world: ", rank,
+                    "/", world);
+        peer_ = MegaMoeImpl::HierarchicalGateway(rank);
+        context.epRankId = static_cast<uint32_t>(rank);
+        context.rankSizePerServer = static_cast<uint32_t>(world);
+        for (int64_t peer = 0; peer < world; ++peer) {
+            if (MegaMoeImpl::UseHierarchicalRoce(&tiling_) &&
+                MegaMoeImpl::HierarchicalHost(static_cast<uint32_t>(peer)) !=
+                    MegaMoeImpl::HierarchicalHost(static_cast<uint32_t>(rank))) {
+                // Cross-host operations use the local symmetric address plus PE, never
+                // an address from the MTE peer table. Keep these entries deliberately null.
+                continue;
+            }
+            void* address = aclshmem_ptr(reinterpret_cast<void*>(address_base), static_cast<int32_t>(peer));
+            TORCH_CHECK(address != nullptr, "rank=", rank, " prepare: cannot resolve peer=", peer);
+            context.epHcclBuffer_[peer] = reinterpret_cast<uint64_t>(address);
         }
-        void* address = aclshmem_ptr(reinterpret_cast<void*>(symmetric_address), static_cast<int32_t>(peer));
-        TORCH_CHECK(address != nullptr, "rank=", rank, " prepare: cannot resolve peer=", peer);
-        context.epHcclBuffer_[peer] = reinterpret_cast<uint64_t>(address);
-    }
-    ASCEND_DEEPEP_CHECK_ACL(
-        aclrtMemcpy(context_.data_ptr(), sizeof(context), &context, sizeof(context), ACL_MEMCPY_HOST_TO_DEVICE));
+        ASCEND_DEEPEP_CHECK_ACL(
+            aclrtMemcpy(tensor.data_ptr(), sizeof(context), &context, sizeof(context), ACL_MEMCPY_HOST_TO_DEVICE));
+        return tensor;
+    };
+    context_ = prepare_context(symmetric_address);
+    if (native) native_context_ = prepare_context(native_address);
 }
 
 void Plan::launch(megamoe::MteLaunchArgs& args, const torch::Tensor& x, const c10_npu::NPUStream& stream,
                   const c10::optional<torch::Tensor>& routed_table, const c10::optional<torch::Tensor>& shared_table,
-                  bool shared_fp8, bool int64_ids, float activation_clamp, uint64_t sequence)
+                  bool shared_fp8, bool int64_ids, float activation_clamp, uint64_t sequence, uint64_t cumulative)
 {
     auto& tiling_ = *tiling_storage_;
     const auto bs = x.size(0), h = x.size(1);
@@ -265,25 +343,35 @@ void Plan::launch(megamoe::MteLaunchArgs& args, const torch::Tensor& x, const c1
                 "RoCE invocation sequence exhausted; recreate SymmBuffer collectively");
     TORCH_CHECK(activation_clamp >= 0 && activation_clamp <= std::numeric_limits<float>::max(),
                 "invalid activation clamp");
-    if (bs != tiling_.bs) {
-        const auto arena = tiling_.arena;
-        tiling_ = MakeTiling(bs, h, hidden, topk, experts, tiling_.epWorldSize, tiling_.numMaxTokensPerRank, 0,
-                             true, tiling_.sharedExpertNum, tiling_.dispatchRanksPerNode, platform_);
-        default_wave_ = tiling_.mGroupsPerWave;
-        tiling_.arena = arena;
-    }
-    tiling_.sharedFp8 = shared_fp8;
-    const bool bf16Decode = MegaMoeImpl::UseBf16Decode(&tiling_, args.x_scales != nullptr);
-    if (tiling_.bf16Decode != bf16Decode) {
-        tiling_.bf16Decode = bf16Decode;
-        const uint32_t stageUb = std::min(tiling_.routeStripeUbOffset, tiling_.roceScratchUbOffset);
-        SetSendMaskConfigs(tiling_, stageUb);
-        SetUnpermuteConfigs(tiling_, MegaMoeImpl::UnpermuteJobCount(&tiling_), stageUb);
-    }
-    tiling_.mGroupsPerWave = default_wave_;
-    if (bs <= MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS) {
-        const auto tiles = CeilDiv(tiling_.hiddenDim / 2U, MegaMoeImpl::GMM1_FUSED_TILE_N);
-        tiling_.mGroupsPerWave = CeilDiv(tiling_.aicNum * (tiling_.sharedFp8 ? 3U : 2U), tiles);
+    const bool native = native_enabled() && args.x_scales && shared_fp8;
+    const bool tiled = routed_table && routed_table->size(0) == 7;
+    TORCH_CHECK(native || (!tiled && !cumulative), "N256 and fused counts require native FP8 EP32");
+    if (native) {
+        tiling_ = native_.at(bs);
+        scratch_->launched = true;
+    } else {
+        tiling_ = *regular_;
+        if (bs != tiling_.bs) {
+            const auto arena = tiling_.arena;
+            tiling_ = MakeTiling(bs, h, hidden, topk, experts, tiling_.epWorldSize, tiling_.numMaxTokensPerRank, 0,
+                                 true, tiling_.sharedExpertNum, tiling_.dispatchRanksPerNode, platform_);
+            default_wave_ = tiling_.mGroupsPerWave;
+            tiling_.arena = arena;
+        }
+        tiling_.sharedFp8 = shared_fp8;
+        const bool bf16Decode = MegaMoeImpl::UseBf16Decode(&tiling_, args.x_scales != nullptr);
+        if (tiling_.bf16Decode != bf16Decode) {
+            tiling_.bf16Decode = bf16Decode;
+            const uint32_t stageUb = std::min(tiling_.routeStripeUbOffset, tiling_.roceScratchUbOffset);
+            SetSendMaskConfigs(tiling_, stageUb);
+            SetUnpermuteConfigs(tiling_, MegaMoeImpl::UnpermuteJobCount(&tiling_), stageUb);
+        }
+        tiling_.mGroupsPerWave = default_wave_;
+        if (bs <= MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS) {
+            const auto tiles = CeilDiv(tiling_.hiddenDim / 2U, MegaMoeImpl::GMM1_FUSED_TILE_N);
+            tiling_.mGroupsPerWave = CeilDiv(tiling_.aicNum * (tiling_.sharedFp8 ? 3U : 2U), tiles);
+        }
+        *regular_ = tiling_;
     }
     tiling_.clampLimit = activation_clamp;
     tiling_.hierarchicalSequence = static_cast<uint32_t>(sequence);
@@ -295,7 +383,7 @@ void Plan::launch(megamoe::MteLaunchArgs& args, const torch::Tensor& x, const c1
         if (!table) return;
         CheckTensor(*table, 2, "expert address table");
         TORCH_CHECK(table->device() == x.device() && table->scalar_type() == torch::kInt64 &&
-                        table->sizes() == torch::IntArrayRef({4, columns}),
+                        table->sizes() == torch::IntArrayRef({tiled && columns == experts ? 7 : 4, columns}),
                     "invalid expert address table");
         auto* rows = table->data_ptr<int64_t>();
         w1 = reinterpret_cast<uint8_t*>(rows);
@@ -314,12 +402,13 @@ void Plan::launch(megamoe::MteLaunchArgs& args, const torch::Tensor& x, const c1
         workspace_ = storage;
     }
     args.workspace = static_cast<uint8_t*>(workspace_.data_ptr());
-    args.context = static_cast<uint8_t*>(context_.data_ptr());
+    auto& context = native ? native_context_ : context_;
+    args.context = static_cast<uint8_t*>(context.data_ptr());
     args.tiling = reinterpret_cast<const uint8_t*>(&tiling_);
-    megamoe::launch_ep32_jit(platform_.block_dim, platform_.ub, stream.stream(), args,
-                             bs <= MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS, int64_ids);
+    variant_ = megamoe::launch_ep32_jit(platform_.block_dim, platform_.ub, stream.stream(), args,
+                             bs <= MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS, int64_ids, native ? experts : 0, tiled, cumulative);
     c10_npu::NPUCachingAllocator::recordStream(workspace_.storage().data_ptr(), stream);
-    c10_npu::NPUCachingAllocator::recordStream(context_.storage().data_ptr(), stream);
+    c10_npu::NPUCachingAllocator::recordStream(context.storage().data_ptr(), stream);
 }
 
 std::array<int64_t, 3> layout(int64_t experts, int64_t tokens, int64_t topk, int64_t hidden)

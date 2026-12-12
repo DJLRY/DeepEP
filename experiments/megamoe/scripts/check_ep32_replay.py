@@ -37,7 +37,7 @@ def input_at(folder, config, kind, rank, step, bs):
     ids = (ids + step) % config["model"]["num_experts"]
     if kind == "bf16":
         return (x.view(np.uint32) >> 16).astype(np.uint16), ids, coeff
-    return *quantize_input(x), ids, coeff
+    return (*quantize_input(x), ids, coeff)
 
 
 def weights(folder, config, rank, role, torch):
@@ -52,13 +52,18 @@ def weights(folder, config, rank, role, torch):
     else:
         pairs = make_weights(n, model["hidden"], model["intermediate_hidden"],
                              config["seed"] + (100000 if shared else rank), native_fp8=shared)
+    return prepare_bank(pairs, shared, torch)
+
+
+def prepare_bank(pairs, shared, torch, *, tiled=False):
     hashes, groups = [], []
     for w, sf in pairs:
         hashes.append(digest((w, sf)))
         dtype = torch.float8_e4m3fn if shared else torch.uint8
         groups.append(([torch.from_numpy(wi).npu().view(dtype) for wi in w],
                        [torch.from_numpy(si).npu().view(torch.float8_e8m0fnu) for si in sf]))
-    owner = prepare_weights_for_mega_moe(*groups, shared=shared)
+    options = {"use_routed_n256": True} if tiled else {}
+    owner = prepare_weights_for_mega_moe(*groups, shared=shared, **options)
     return owner, hashes
 
 
@@ -112,7 +117,7 @@ class DeviceCase:
                          cumulative_local_expert_recv_stats=self.counts if stats else None)
 
     def expected_counts(self, ids):
-        hist = np.bincount(ids.ravel(), minlength=self.buf.num_experts)
+        hist = np.bincount(ids[ids >= 0], minlength=self.buf.num_experts)
         total = np.sum(self.group.all_gather(hist.tolist(), "physical routes"), axis=0)
         return np.split(total, WORLD)[self.group.rank()]
 

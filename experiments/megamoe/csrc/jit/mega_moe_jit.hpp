@@ -24,8 +24,10 @@ struct MteLaunchArgs;
 void init_mega_moe_jit(const std::string& package_root, const std::string& ascend_home);
 
 void launch_mega_moe_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, const MteLaunchArgs& args);
-void launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, const MteLaunchArgs& args,
-                     bool small_batch, bool int64_ids);
+void gate_ep32_jit(uint32_t ub_bytes, void* stream, int64_t* ticks);
+void drain_ep32_jit(uint32_t ub_bytes, void* stream, uint32_t peer);
+std::string launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, const MteLaunchArgs& args,
+                     bool small_batch, bool int64_ids, uint32_t experts, bool tiled, uint64_t cumulative);
 void launch_mega_moe_urma_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream,
                               const MegaMoeUrma::Arguments* args);
 

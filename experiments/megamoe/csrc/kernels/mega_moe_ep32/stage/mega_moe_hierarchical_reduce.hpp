@@ -82,11 +82,26 @@ __aicore__ inline void InitializeHierarchicalReducedCombine(const MoeStageCommon
     const bool contiguous = UseAiv0CombineOwners(params.tilingData);
     const uint32_t begin = contiguous ? count * lane / owners : lane;
     const uint32_t end = contiguous ? count * (lane + 1U) / owners : count;
+#ifdef DEEPEP_EP32_NATIVE
+    uint32_t latest[10];  // ceil(256/28) rows per QP
+#endif
     for (uint32_t i = begin; i < end; i += contiguous ? 1U : owners) {
         const uint32_t token = ReadGmByPassDCache(plan + 1 + common.tokenNum + i);
-        const uint32_t mask = ReadGmByPassDCache(plan + 1 + token);
+        const uint32_t mask = ReadGmByPassDCache(plan + 1 + (token & 65535U));
+#ifdef DEEPEP_EP32_NATIVE
+        uint32_t j = progress.owned++;
+        const uint32_t last = token >> 16U;
+        while (j && latest[j - 1] > last) {
+            latest[j] = latest[j - 1];
+            progress.tokens[j] = progress.tokens[j - 1];
+            --j;
+        }
+        latest[j] = last;
+        progress.tokens[j] = token & 65535U;
+#else
         progress.tokens[progress.owned++] = token;
-        progress.pendingTopkMasks[token] = mask;
+#endif
+        progress.pendingTopkMasks[token & 65535U] = mask;
         progress.expectedRows += CombineMaskCount(mask);
     }
     progress.initialized = true;
@@ -101,7 +116,11 @@ __aicore__ inline void ReduceAndPostHierarchicalToken(const MoeStageCommonConfig
                                                       __ubuf__ uint8_t* roceScratch)
 {
     const uint32_t hidden = common.tokenHiddenDim;
+#ifdef DEEPEP_EP32_NATIVE
+    constexpr uint32_t inputBuffers = 6U;
+#else
     constexpr uint32_t inputBuffers = 2U;
+#endif
     const uint32_t inputStride = CalcGatewayCombineInputUbRowBytes(params.tilingData) / sizeof(bfloat16_t);
     const uint32_t inputBytes = inputStride * inputBuffers * sizeof(bfloat16_t);
     const uint32_t sumBytes = CalcGatewayCombineSumUbBytes(params.tilingData);
@@ -119,73 +138,95 @@ __aicore__ inline void ReduceAndPostHierarchicalToken(const MoeStageCommonConfig
     {
         DataCopyPad(weights, weightGm[static_cast<uint64_t>(token) * common.topK], {1U, common.topK * 4U, 0U, 0U, 0U},
                     {false, 0U, 0U, 0U});
-        // The first row's MTE2_V also acquires these weights. No Scalar weight
-        // read or per-row S_V handoff is needed by the fused row VF.
-        bool first = true;
-        uint32_t consumed = 0U;
+#ifdef DEEPEP_EP32_NATIVE
+        uint32_t start = 0;
+        const uint32_t run = ConsecutiveSlots(mask, start);
+        if (run) {
+            LoadGatewayCombineRow(input, rows, static_cast<uint64_t>(token) * common.topK + start, hidden, run);
+            SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
+            asc_vf_call<SumConsecutiveVF>(reinterpret_cast<__ubuf__ bfloat16_t*>(input.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float*>(weights.GetPhyAddr()) + start,
+                reinterpret_cast<__ubuf__ float*>(sum.GetPhyAddr()), run, 22U * GATEWAY_DATA_BYTES / 2U);
+            SyncFuncStatic<HardEvent::V_MTE2, EVENT_ID0>();
+        } else
+#endif
+        {
+            // The first row's MTE2_V also acquires these weights. No Scalar weight
+            // read or per-row S_V handoff is needed by the fused row VF.
+            bool first = true;
+            uint32_t consumed = 0U;
 
-        // The caller supplies a nonempty ready mask. Seed one load, then
-        // prefetch only the next selected expert in the original top-k order.
-        uint32_t topk = 0U;
-        while ((mask & (uint32_t{1} << topk)) == 0U) ++topk;
-        LoadGatewayCombineRow(input, rows, static_cast<uint64_t>(token) * common.topK + topk, hidden);
-        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            // The caller supplies a nonempty ready mask. Seed one load, then
+            // prefetch only the next selected expert in the original top-k order.
+            uint32_t topk = 0U;
+            while ((mask & (uint32_t{1} << topk)) == 0U) ++topk;
+            LoadGatewayCombineRow(input, rows, static_cast<uint64_t>(token) * common.topK + topk, hidden);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
-        for (uint32_t topk = 0U; topk < common.topK; ++topk) {
-            if ((mask & (uint32_t{1} << topk)) == 0U) {
-                continue;
-            }
-            const uint32_t slot = consumed & 1U;
-
-            uint32_t next = topk + 1U;
-            while (next < common.topK && (mask & (uint32_t{1} << next)) == 0U) ++next;
-            if (next < common.topK) {
-                const uint32_t nextSlot = slot ^ 1U;
-                if (consumed != 0U) {
-                    WaitFlag<HardEvent::V_MTE2>(static_cast<TEventID>(nextSlot));
+            for (uint32_t topk = 0U; topk < common.topK; ++topk) {
+                if ((mask & (uint32_t{1} << topk)) == 0U) {
+                    continue;
                 }
-                LoadGatewayCombineRow(input[nextSlot * inputStride], rows,
-                                      static_cast<uint64_t>(token) * common.topK + next, hidden);
-                SetFlag<HardEvent::MTE2_V>(static_cast<TEventID>(nextSlot));
-            }
-            WaitFlag<HardEvent::MTE2_V>(static_cast<TEventID>(slot));
+                const uint32_t slot = consumed & 1U;
 
-            auto* rowUb = reinterpret_cast<__ubuf__ bfloat16_t*>(input[slot * inputStride].GetPhyAddr());
-            auto* sumUb = reinterpret_cast<__ubuf__ float*>(sum.GetPhyAddr());
-            auto* weightUb = reinterpret_cast<__ubuf__ float*>(weights.GetPhyAddr()) + topk;
-            if (first) {
-                asc_vf_call<AccumulateGatewayCombineRowVF<true>>(rowUb, sumUb, weightUb, hidden);
-                first = false;
-            } else {
-                asc_vf_call<AccumulateGatewayCombineRowVF<false>>(rowUb, sumUb, weightUb, hidden);
-            }
-            // Order sum stores before the next VF's sum loads. Within the VF,
-            // conversion/product stay in registers instead of a temporary UB row.
-            PipeBarrier<PIPE_V>();
+                uint32_t next = topk + 1U;
+                while (next < common.topK && (mask & (uint32_t{1} << next)) == 0U) ++next;
+                if (next < common.topK) {
+                    const uint32_t nextSlot = slot ^ 1U;
+                    if (consumed != 0U) {
+                        WaitFlag<HardEvent::V_MTE2>(static_cast<TEventID>(nextSlot));
+                    }
+                    LoadGatewayCombineRow(input[nextSlot * inputStride], rows,
+                                          static_cast<uint64_t>(token) * common.topK + next, hidden);
+                    SetFlag<HardEvent::MTE2_V>(static_cast<TEventID>(nextSlot));
+                }
+                WaitFlag<HardEvent::MTE2_V>(static_cast<TEventID>(slot));
 
-            SetFlag<HardEvent::V_MTE2>(static_cast<TEventID>(slot));
-            ++consumed;
+                auto* rowUb = reinterpret_cast<__ubuf__ bfloat16_t*>(input[slot * inputStride].GetPhyAddr());
+                auto* sumUb = reinterpret_cast<__ubuf__ float*>(sum.GetPhyAddr());
+                auto* weightUb = reinterpret_cast<__ubuf__ float*>(weights.GetPhyAddr()) + topk;
+                if (first) {
+                    asc_vf_call<AccumulateGatewayCombineRowVF<true>>(rowUb, sumUb, weightUb, hidden);
+                    first = false;
+                } else {
+                    asc_vf_call<AccumulateGatewayCombineRowVF<false>>(rowUb, sumUb, weightUb, hidden);
+                }
+                // Order sum stores before the next VF's sum loads. Within the VF,
+                // conversion/product stay in registers instead of a temporary UB row.
+                PipeBarrier<PIPE_V>();
+
+                SetFlag<HardEvent::V_MTE2>(static_cast<TEventID>(slot));
+                ++consumed;
+            }
+
+            // Consume the last release event of each used slot before returning
+            // to a caller that may reuse UB for ready scans or local Combine.
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+            if (consumed > 1U) WaitFlag<HardEvent::V_MTE2>(static_cast<TEventID>(1U));
         }
 
-        // Consume the last release event of each used slot before returning
-        // to a caller that may reuse UB for ready scans or local Combine.
-        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-        if (consumed > 1U) WaitFlag<HardEvent::V_MTE2>(static_cast<TEventID>(1U));
-
         SyncFuncStatic<HardEvent::V_MTE3, EVENT_ID0>();
-        DataCopy(partialGm[static_cast<uint64_t>(token) * hidden], sum, hidden);
+        DataCopy(partialGm[static_cast<uint64_t>(token) * PartialStride(hidden)], sum, hidden);
         SyncFuncStatic<HardEvent::MTE3_S, EVENT_ID0>();
     }
     // The same AIV produced this GM row and owns this QP. No cross-core ready
     // flag or separate sender is needed. Each row stays immutable until quiet.
-    const uint64_t offset = static_cast<uint64_t>(token) * hidden * sizeof(float);
+    const uint64_t offset = static_cast<uint64_t>(token) * PartialStride(hidden) * sizeof(float);
+    uint32_t bytes = hidden * sizeof(float);
+#ifdef DEEPEP_EP32_NATIVE
+    WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.combinePartialSendPtr + offset + bytes),
+                        static_cast<int32_t>(params.tilingData->hierarchicalSequence));
+    DataSyncBarrier<MemDsbT::DDR>();
+    bytes += sizeof(uint32_t);
+#endif
     RocePutBytes(params.peermemInfo.combinePartialRecvPtr + offset, params.peermemInfo.combinePartialSendPtr + offset,
-                 hidden * sizeof(float), HierarchicalGateway(common.rankId), roceScratch, lane + 1U);
+                 bytes, HierarchicalGateway(common.rankId), roceScratch, lane + 1U);
 }
 
 __aicore__ inline bool TryProgressHierarchicalReducedCombine(const MoeStageCommonConfig& common, const Params& params,
                                                              HierarchicalCombineProgress& progress, uint32_t lane,
-                                                             __ubuf__ uint8_t* roceScratch, uint32_t maxPosts = 1U)
+                                                             __ubuf__ uint8_t* roceScratch, uint32_t maxPosts = 1U,
+                                                             uint32_t checks = 1U)
 {
     if constexpr (g_coreType == AIC) {
         return false;
@@ -215,7 +256,7 @@ __aicore__ inline bool TryProgressHierarchicalReducedCombine(const MoeStageCommo
             progress.sentRows += CombineMaskCount(mask);
             ++posts;
         }
-        if (maxPosts == 1U) break;
+        if (maxPosts == 1U && --checks == 0U) break;
     }
     progress.nextRow = cursor;
     return posts != 0U;

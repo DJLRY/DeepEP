@@ -64,6 +64,10 @@ struct ExpertTokenRange {
 using Mc2MoeContext = Mc2Aclnn::Mc2MoeContext;
 
 struct GMMAddrInfo {
+#ifdef DEEPEP_EP32_NATIVE
+    GM_ADDR panel = nullptr;
+    uint32_t expert = 0;
+#endif
     GM_ADDR aGlobal;
     GM_ADDR bGlobal;
     GM_ADDR aScaleGlobal;
@@ -94,6 +98,9 @@ struct CombineCommParams {
 
 // 保存 TensorList 入口地址，供按 expert 布局解析当前专家权重。
 struct ExpertWeightTensorListAddrs {
+#ifdef DEEPEP_EP32_N256
+    GM_ADDR panels = nullptr;
+#endif
     GM_ADDR weight1 = nullptr;
     GM_ADDR weightScales1 = nullptr;
     GM_ADDR weight2 = nullptr;

@@ -121,14 +121,14 @@ __aicore__ inline void PostHierarchicalPayloadLane(const MoeStageCommonConfig& c
 // The per-core stripe and Dispatch probe staging have disjoint lifetimes.
 // Keep the pre-zeroed reset buffer and rail count accumulators intact.
 __aicore__ inline void BroadcastRouteBlock(GM_ADDR* peers, uint64_t offset, GM_ADDR source, uint32_t bytes,
-                                           uint32_t first, uint32_t stride, uint32_t skip, const Params& params)
+                                           uint32_t first, uint32_t stride, uint32_t skip, const Params& params, uint32_t count = 4U)
 {
     GlobalTensor<uint8_t> src, dst;
     src.SetGlobalBuffer(source);
     LocalTensor<uint8_t> block(TPosition::VECCALC, params.tilingData->routeStripeUbOffset, bytes);
     DataCopy(block, src[0], bytes);
     SyncFuncStatic<HardEvent::MTE2_MTE3, MEGAMOE_ROCE_EVENT_ID>();
-    for (uint32_t i = 0; i < 4U; ++i) {
+    for (uint32_t i = 0; i < count; ++i) {
         if (i == skip) continue;
         dst.SetGlobalBuffer(peers[first + i * stride] + offset);
         DataCopy(dst[0], block, bytes);
@@ -231,6 +231,10 @@ __aicore__ inline void GatherRouteStripes(const AivJobContext& job, const MoeSta
     }
 }
 
+#ifdef DEEPEP_EP32_NATIVE
+#include "mega_moe_native_dispatch.hpp"
+#endif
+
 __aicore__ inline void GatherAndPostHierarchicalDispatch(const AivJobContext& job, const MoeStageCommonConfig& common,
                                                          const Params& params, GM_ADDR* winRankAddr,
                                                          const SendMaskConfig& config, SendMaskScratch& scratch)
@@ -243,6 +247,10 @@ __aicore__ inline void GatherAndPostHierarchicalDispatch(const AivJobContext& jo
     }
     const uint32_t myHost = HierarchicalHost(common.rankId);
     const uint32_t otherHost = 1U - myHost;
+#ifdef DEEPEP_EP32_NATIVE
+    NativeDispatch(job.jobIndex, common, params, winRankAddr, config, scratch);
+    return;
+#endif
     const uint32_t lane = HierarchicalDispatchLane(job.jobIndex);
     if (lane < HIERARCHICAL_DISPATCH_QPS) PostHierarchicalPayloadLane(common, params, lane);
     if (UseRouteAllGather(params.tilingData)) {
@@ -303,8 +311,13 @@ __aicore__ inline uint32_t ProbePayloadLanes(const MoeStageCommonConfig& common,
     for (uint32_t lane = 0; lane < HIERARCHICAL_DISPATCH_QPS; ++lane) {
         const uint32_t bit = 1U << lane;
         if (ready & bit) continue;
+#ifdef DEEPEP_EP32_NATIVE
+        const uint32_t begin = lane;
+        const uint32_t end = lane < common.tokenNum ? lane + (common.tokenNum - lane - 1U) / 16U * 16U + 1U : lane;
+#else
         const uint32_t begin = HierarchicalPayloadTokenBegin(common.tokenNum, lane);
         const uint32_t end = HierarchicalPayloadTokenBegin(common.tokenNum, lane + 1U);
+#endif
         if (begin == end) {
             ready |= bit;
             continue;

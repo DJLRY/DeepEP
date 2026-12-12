@@ -16,6 +16,9 @@
 #ifdef DEEPEP_MEGAMOE_ROCE
 #include "kernels/mega_moe_ep32/common/mega_moe_roce.hpp"
 #include "kernels/mega_moe_ep32/stage/mega_moe_route_host_masks.hpp"
+#ifdef DEEPEP_EP32_NATIVE
+#include "kernels/mega_moe_ep32/stage/mega_moe_combine_vf.hpp"
+#endif
 #endif
 
 namespace MegaMoeImpl {
@@ -32,8 +35,12 @@ struct TokenUnpermuteConfig {
 
 struct TokenUnpermuteScratch {
 #ifdef DEEPEP_MEGAMOE_ROCE
+#ifdef DEEPEP_EP32_NATIVE
+    static constexpr uint32_t maxRows = (HIERARCHICAL_MAX_TOKENS + 55U) / 56U;
+#else
     static constexpr uint32_t outputJobs = 2U * BF16_DECODE_AICS - HIERARCHICAL_COMBINE_QPS;
     static constexpr uint32_t maxRows = (BF16_DECODE_MAX_TOKENS + outputJobs - 1U) / outputJobs;
+#endif
     uint32_t acquiredQps = 0;
     int32_t incomingQp[maxRows]{};
     uint32_t localMasks[maxRows]{};
@@ -184,13 +191,32 @@ __aicore__ inline void AccumulateHierarchicalReducedToken(const TokenUnpermuteCo
         SyncFuncStatic<HardEvent::S_MTE2, EVENT_ID0>();
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
     }
+    bool first = true;
+#ifdef DEEPEP_EP32_NATIVE
+    uint32_t start = 0;
+    const uint32_t run = ConsecutiveSlots(localMask, start);
+    if (run && run <= bufferConfig.inputBufferCount) {
+        for (uint32_t i = 0; i < run; ++i) WaitFlag<HardEvent::V_MTE2>(static_cast<TEventID>(i));
+        auto input = scratch.dataResTensor[bufferConfig.bf16SlotElementCount];
+        DataCopy(input, expandedX[(tokenIdx * common.topK + start) * common.tokenHiddenDim],
+                 run * common.tokenHiddenDim);
+        SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
+        asc_vf_call<SumConsecutiveVF>(reinterpret_cast<__ubuf__ bfloat16_t*>(input.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float*>(scratch.topKWeightsTensor.GetPhyAddr()) + localIdx * common.topK + start,
+            reinterpret_cast<__ubuf__ float*>(scratch.dataResFp32Tensor.GetPhyAddr()), run, common.tokenHiddenDim);
+        PipeBarrier<PIPE_V>();
+        for (uint32_t i = 0; i < run; ++i) SetFlag<HardEvent::V_MTE2>(static_cast<TEventID>(i));
+        localMask = 0;
+        first = false;
+    }
+#else
     const uint32_t allMask = 0xffffffffU >> (32U - common.topK);
     if (localMask == allMask) {
         AccumulateMoeExpertsForToken<COMBINE_NO_QUANT, false>(context, common, scratch, tokenIdx, localIdx, expandedX,
                                                               bufferConfig);
         return;
     }
-    bool first = true;
+#endif
     for (uint32_t k = 0U; k < common.topK; ++k) {
         if ((localMask & (uint32_t{1} << k)) == 0U) {
             continue;
@@ -224,6 +250,12 @@ __aicore__ inline void AccumulateHierarchicalReducedToken(const TokenUnpermuteCo
     // Acquire the remote partial while the vector pipe finishes using the local input slot.
     if (UseInputEarlyClosure(params.tilingData, params.inputScaleGmAddr != nullptr) && params.tilingData->aicNum == BF16_DECODE_AICS) {
         const uint32_t qp = scratch.incomingQp[tokenIdx - scratch.firstOutput];
+#ifdef DEEPEP_EP32_NATIVE
+        auto* row = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.combinePartialRecvPtr) +
+                    static_cast<uint64_t>(tokenIdx) * (common.tokenHiddenDim + 8U);
+        RoceWaitCommit(row + common.tokenHiddenDim, params.tilingData->hierarchicalSequence,
+                       HierarchicalGateway(common.rankId), nullptr, qp + 1U);
+#else
         if ((scratch.acquiredQps & (1U << qp)) == 0) {
             auto* commit = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.combineReduceCommitPtr +
                                                              qp * HIERARCHICAL_FLAG_BYTES);
@@ -231,12 +263,14 @@ __aicore__ inline void AccumulateHierarchicalReducedToken(const TokenUnpermuteCo
                            HierarchicalGateway(common.rankId), nullptr, qp + 1U);
             scratch.acquiredQps |= 1U << qp;
         }
+#endif
     }
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
     auto partial = scratch.dataResFp32Tensor[bufferConfig.fp32SlotElementCount];
     GlobalTensor<float> partialGm;
     partialGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(params.peermemInfo.combinePartialRecvPtr));
-    DataCopy(partial, partialGm[static_cast<uint64_t>(tokenIdx) * common.tokenHiddenDim], common.tokenHiddenDim);
+    DataCopy(partial, partialGm[static_cast<uint64_t>(tokenIdx) * PartialStride(common.tokenHiddenDim)],
+             common.tokenHiddenDim);
     SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
     if (first) {
         DataCopy(scratch.dataResFp32Tensor, partial, common.tokenHiddenDim);
@@ -306,8 +340,14 @@ __aicore__ inline void ProcessTokenUnpermuteBatch(
     for (int32_t bufferIdx = 0; bufferIdx < bufferConfig.inputBufferCount; ++bufferIdx) {
         SetFlag<HardEvent::V_MTE2>(static_cast<TEventID>(bufferIdx));
     }
+#ifdef DEEPEP_EP32_NATIVE
+    for (uint32_t local = 0; local < 2U; ++local)
+#endif
     for (int32_t localIdx = 0; localIdx < batchTokenCount; ++localIdx) {
         int32_t tokenIdx = jobOffset + batchTokenOffset + localIdx;
+#ifdef DEEPEP_EP32_NATIVE
+        if ((scratch.localMasks[tokenIdx - scratch.firstOutput] != 0U) != (local != 0U)) continue;
+#endif
 #ifdef DEEPEP_MEGAMOE_ROCE
         if (UseHierarchicalCombineReduction(params.tilingData)) {
             AccumulateHierarchicalReducedToken(context, common, params, scratch, tokenIdx, localIdx, expandedX,
@@ -405,7 +445,13 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
     if constexpr (g_coreType == AIC) {
         return;
     }
+#ifdef DEEPEP_EP32_NATIVE
+    const uint32_t id = context.job.jobIndex, jobs = context.job.totalJobs;
+    const uint32_t per = common.tokenNum / jobs, extra = common.tokenNum % jobs;
+    WorkRange tokenRange{id * per + (id < extra ? id : extra), per + (id < extra)};
+#else
     WorkRange tokenRange = TilingByJobContext(common.tokenNum, context.job.jobIndex, context.job.totalJobs, 1U);
+#endif
     if (tokenRange.count == 0U) {
         return;
     }
@@ -422,7 +468,7 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
 #else
         GlobalTensor<uint32_t> source;
         source.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(params.expertIdxGmAddr));
-        DataCopy(ids, source, words);
+        DataCopyPad(ids, source, {1U, words * 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
         SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
 #endif
         const uint32_t width = common.moeExpertPerRank * HIERARCHICAL_RANKS_PER_HOST;

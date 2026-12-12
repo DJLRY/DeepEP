@@ -330,15 +330,73 @@ void launch_mega_moe_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, co
     LaunchMte(kernel, block_dim, ub_bytes, stream, args, tiling);
 }
 
-void launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, const MteLaunchArgs& args,
-                     bool small_batch, bool int64_ids)
+// Benchmark only. The vector task and the following fused kernel share one stream.
+void gate_ep32_jit(uint32_t ub_bytes, void* stream, int64_t* ticks)
+{
+    EnsureMegaJit();
+    auto kernel = CompiledKernel("ep32_gate", R"(
+#include "kernel_operator.h"
+extern "C" __global__ __vector__ void ep32_gate(__gm__ int64_t* ticks) {
+    const int64_t target = ticks[0];
+    int64_t now = AscendC::GetSystemCycle();
+    if (target > now && target - now < 1000000000LL)
+        while (now < target) now = AscendC::GetSystemCycle();
+    ticks[1] = now;
+}
+)", false);
+    mte_jit->launch(kernel, MegaLaunchOptions(1, ub_bytes, stream), ticks);
+}
+
+void drain_ep32_jit(uint32_t ub_bytes, void* stream, uint32_t peer)
+{
+    EnsureMegaJit();
+    auto kernel = CompiledKernel("mega_moe_ep32_drain", R"(
+#include <kernels/mega_moe_ep32/common/mega_moe_roce.hpp>
+extern "C" __global__ __vector__ void mega_moe_ep32_drain(uint32_t peer) {
+    AscendC::InitSocState();
+    AscendC::LocalTensor<uint8_t> scratch(AscendC::TPosition::VECCALC, 0, 256);
+    MegaMoeImpl::RoceFinishOutstanding(peer, reinterpret_cast<__ubuf__ uint8_t*>(scratch.GetPhyAddr()),
+                                       AscendC::GetBlockIdx() + 1U);
+}
+)", false, true);
+    mte_jit->launch(kernel, MegaLaunchOptions(28, ub_bytes, stream), peer);
+}
+
+std::string launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, const MteLaunchArgs& args,
+                     bool small_batch, bool int64_ids, uint32_t experts, bool tiled, uint64_t cumulative)
 {
     EnsureMegaJit();
     // DeepJIT passes the tiling by value. Keep the EP32 ABI out of the ordinary MTE translation unit.
+    if (experts) {
+        std::string name = experts == 4 ? "mega_moe_ep32_fp8_dspark" : "mega_moe_ep32_fp8_bs96";
+        std::string prefix = "#define DEEPEP_EP32_NATIVE 1\n";
+        if (tiled) {
+            name += "_n256";
+            prefix += "#define DEEPEP_EP32_N256 1\n";
+        }
+        if (int64_ids) name += "_i64";
+        if (cumulative) {
+            name += "_acc";
+            prefix += "#define DEEPEP_EP32_ACCUMULATE 1\n";
+        }
+#ifdef DEEPEP_MEGAMOE_TIMER
+        name += "_timer";
+#endif
+        auto source = MteSource(true, true, false);
+        for (size_t i = 0; (i = source.find("mega_moe_jit", i)) != std::string::npos; i += name.size())
+            source.replace(i, sizeof("mega_moe_jit") - 1, name);
+        std::array<uint64_t, 47> tiling;
+        std::memcpy(tiling.data(), args.tiling, 368);
+        tiling.back() = cumulative;
+        auto kernel = CompiledKernel(name, prefix + source, false, true, int64_ids);
+        LaunchMte(kernel, block_dim, ub_bytes, stream, args, tiling);
+        return name;
+    }
     std::array<uint64_t, 46> tiling;
     std::memcpy(tiling.data(), args.tiling, sizeof(tiling));
     auto kernel = CompiledKernel("mega_moe_ep32", MteSource(true, small_batch, false), false, true, int64_ids);
     LaunchMte(kernel, block_dim, ub_bytes, stream, args, tiling);
+    return "mega_moe_ep32";
 }
 
 void launch_mega_moe_urma_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream,

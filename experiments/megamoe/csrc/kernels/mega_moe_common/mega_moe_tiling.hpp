@@ -245,6 +245,9 @@ struct MegaMoeTilingData {
     // Gather stripes retire at the input barrier. RoCE and probes also run during routed GMM.
     uint32_t routeStripeUbOffset;
     MegaMoeArenaOffsets arena;
+#ifdef DEEPEP_EP32_NATIVE
+    uint64_t cumulative;
+#endif
 #endif
 };
 #ifdef DEEPEP_MEGAMOE_ROCE

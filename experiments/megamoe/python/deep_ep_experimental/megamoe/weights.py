@@ -136,15 +136,15 @@ def _validate(l1, l2, planar):
         raise ValueError("planar and fused GMM1 must match")
 
 
-def _prepare(l1, l2, shared, layout, planar_l1, *, single_expert=False):
+def _prepare(l1, l2, shared, layout, planar_l1, *, single_expert=False, fused_only=False, tiled=False):
     import torch
 
     def pair(value):
         w, s = value
-        if layout != "nd" and s.dtype in (torch.int16, torch.int32):
+        if (tiled or layout != "nd") and s.dtype in (torch.int16, torch.int32):
             if w.ndim != 3:
                 raise ValueError("prepared weights must have three dimensions")
-            k = w.shape[-1] * (2 if w.dtype == torch.uint8 else 1)
+            k = w.shape[-1] * (2 if w.dtype in (torch.int8, torch.uint8) else 1)
             pack = 64 if s.dtype == torch.int16 else 128
             if k % pack or tuple(s.shape) != (*w.shape[:2], k // pack) or not s.is_contiguous() or _format_class(s) != 2:
                 raise ValueError("invalid packed int32 scale shape or storage")
@@ -158,10 +158,29 @@ def _prepare(l1, l2, shared, layout, planar_l1, *, single_expert=False):
 
     l1, l2 = pair(l1), pair(l2)
     dual = not shared and l1[0].dtype in (torch.uint8, torch.int8)
+    if fused_only and (not dual or planar_l1 is not None):
+        raise ValueError("fused_only requires routed FP4 without planar_l1")
+    if tiled:
+        if layout not in ("nd", "planar_nz", "prepared"):
+            raise ValueError("invalid N256 source layout")
+        slots = []
+        for i, ((w, scale), (n, width)) in enumerate(zip((l1, l2), ((4608, 2560), (5120, 1152)))):
+            if (w.shape != (1, n, width) or w.dtype not in (torch.uint8, torch.int8)
+                    or scale.shape != (1, n, width // 32, 2) or scale.dtype != torch.float8_e8m0fnu
+                    or w.device != l1[0].device or scale.device != w.device or _format_class(scale) != 2):
+                raise ValueError("N256 requires routed H5120/I2304 FP4 and E8M0 scales")
+            w = w.view(torch.uint8) if layout == "nd" else _fp4_cast(_bound_weight(w), 2).reshape(w.shape)
+            s = scale.view(torch.uint8)
+            if i == 0 and layout != "prepared":
+                w, s = _interleave_gate_up_128(w), _interleave_gate_up_128(s)
+            # CATLASS Weight4BitnZ uses 32 FP4 values per C0. One independent slab per N256.
+            raw = w.reshape(n // 256, 256, width // 16, 16).transpose(1, 2).contiguous().view(w.shape)
+            slots.append((raw, s.contiguous().clone().view(scale.dtype)))
+        return slots[0], slots[1], slots[0]
     if layout == "nd":
         if planar_l1 is not None:
             raise ValueError("planar_l1 belongs to prepared input")
-        l1, l2 = _transform_nd_pairs(l1, l2, shared=shared, single_expert=single_expert)
+        l1, l2 = _transform_nd_pairs(l1, l2, shared=shared, single_expert=single_expert, fused_only=fused_only)
         planar = getattr(l1, "planar", getattr(l1, "_planar", l1))
     elif layout == "planar_nz":
         if l1[0].dtype != torch.uint8 or planar_l1 is not None:
@@ -171,13 +190,15 @@ def _prepare(l1, l2, shared, layout, planar_l1, *, single_expert=False):
         if dual:
             l1 = _reorder(planar, False)
     elif layout == "prepared":
-        if dual != (planar_l1 is not None):
+        if (dual and not fused_only) != (planar_l1 is not None):
             raise ValueError("prepared routed FP4 requires planar_l1")
-        planar = pair(planar_l1) if dual else l1
+        planar = pair(planar_l1) if planar_l1 is not None else l1
         if shared and l1[0].dtype == torch.float8_e4m3fn:
             planar = _reorder(l1, inverse=True)
     else:
         raise ValueError("input_layout must be nd, planar_nz or prepared")
+    if fused_only:
+        planar = l1
     _validate(l1, l2, planar)
     if shared and l1[0].dtype == torch.float8_e4m3fn:
         if not isinstance(l1, _SharedFp8Pair):
@@ -242,12 +263,16 @@ def _single(pair, layout):
     return expanded
 
 
-def _records(l1, l2, shared, layout, planar):
+def _records(l1, l2, shared, layout, planar, *, fused_only=False, tiled=False):
     groups = _expert_group(l1), _expert_group(l2)
     if groups == (None, None):
         if planar is not None and _expert_group(planar) is not None:
             raise ValueError("planar_l1 must match the continuous projections")
-        return False, [_prepare(l1, l2, shared, layout, planar)]
+        if not tiled or layout != "nd":
+            if tiled:
+                raise ValueError("supply NZ weights as independent expert lists")
+            return False, [_prepare(l1, l2, shared, layout, planar, fused_only=fused_only)]
+        groups = tuple(list(zip(*pair, strict=True)) for pair in (l1, l2))
     if any(g is None or not len(g) for g in groups):
         raise ValueError("supply complete nonempty lists for both projections")
     planes = [None] * len(groups[0]) if planar is None else _expert_group(planar)
@@ -270,7 +295,7 @@ def _records(l1, l2, shared, layout, planar):
         return entries
 
     records = [
-        _prepare(x, y, shared, layout, p, single_expert=True)
+        _prepare(x, y, shared, layout, p, single_expert=True, fused_only=fused_only, tiled=tiled)
         for x, y, p in zip(
             normalized(groups[0]),
             normalized(groups[1]),
@@ -330,8 +355,39 @@ def _signature(record):
     )
 
 
+# Each projection starts with a cache line (base, bits), followed by N16 x K512 blocks.
+_PANEL_BYTES = 64 + 4608 * 80 + 5120 * 40
+
+
+def _pack_panels(records, panels):
+    import torch
+
+    valid = None
+    for record, panel in zip(records, panels, strict=True):
+        for _, scale in record[:2]:
+            n = scale.shape[1]
+            raw = scale.view(torch.uint8).reshape(n, -1).int()
+            base, span = raw.min(), raw.max()
+            span = span - base
+            valid = span <= 15 if valid is None else valid & (span <= 15)
+            narrow = span <= 3
+            delta = torch.nn.functional.pad(raw - base, (0, -raw.shape[1] % 16))
+            # Each K256 half is already in CATLASS nN order [N16 group, K64 pair, lane, byte].
+            codes = delta.view(n // 256, 16, 16, -1, 2, 4, 2).permute(0, 3, 4, 1, 5, 2, 6)
+            a, b, c, d = codes.reshape(-1, 4, 256).unbind(1)
+            packed = torch.stack((a + 16 * b, c + 16 * d), 1).flatten()
+            half = a.numel()
+            packed[:half] = torch.where(narrow, (a + 4 * b + 16 * c + 64 * d).flatten(), packed[:half])
+            panel[:2].copy_(torch.stack((base, 4 - 2 * narrow.int())))
+            panel[32:32 + packed.numel()].copy_(packed)
+            panel = panel[32 + packed.numel():]
+    return valid
+
+
 class PreparedWeights:
-    def __init__(self, l1, l2, shared, layout, planar):
+    fused_only = use_routed_n256 = False
+
+    def __init__(self, l1, l2, shared, layout, planar, fused_only=False, use_routed_n256=False):
         import torch
 
         group = _expert_group(l1)
@@ -342,7 +398,10 @@ class PreparedWeights:
         _outside_capture(self._device)
         self._lock = RLock()
         self.shared = shared
-        self.list_mode, self._records = _records(l1, l2, shared, layout, planar)
+        self.use_routed_n256 = use_routed_n256
+        self.fused_only = fused_only or use_routed_n256
+        self.list_mode, self._records = _records(l1, l2, shared, layout, planar,
+                                                fused_only=self.fused_only, tiled=use_routed_n256)
 
         self._dual = self._records[0][0][0].data_ptr() != self._records[0][2][0].data_ptr()
         _validate_slots(self._records, self._dual)
@@ -356,10 +415,17 @@ class PreparedWeights:
         self._exported = {}
         self._valid = True
         self._pending = set()
+        self._copies_complete = True
         self._staged_aliases = {}
         self._dirty_tables = False
+        if use_routed_n256:
+            if self.count not in (4, 13):
+                raise ValueError("native EP32 requires 4 or 13 local experts")
+            self._panels = torch.empty((self.count, _PANEL_BYTES), dtype=torch.uint8, device=self._device)
+            self.storage_bases.add(self._panels.data_ptr())
         if self.list_mode:
             self._publish_tables()
+            self.storage_bases.update(t.data_ptr() for t in self._tables.values())
         self.commit_prepared_update()
 
     def _addresses(self):
@@ -372,6 +438,7 @@ class PreparedWeights:
     def _remember_storage(self):
         self._addresses_at_bind = self._addresses()
         self.storage_bases = {base for base, _ in self._addresses_at_bind}
+        self.storage_bases.update(t.data_ptr() for t in getattr(self, "_tables", {}).values())
 
     def _check_bindings(self):
         if any(
@@ -393,11 +460,15 @@ class PreparedWeights:
 
         for fused, index in ((True, 0), (False, 2)):
             rows = [[r[p][s].data_ptr() for r in self._records] for p, s in ((index, 0), (1, 0), (index, 1), (1, 1))]
+            if self.use_routed_n256:
+                rows.extend([*rows[:2], [0] * self.count])
             host = torch.tensor(rows, dtype=torch.int64, device="cpu", pin_memory=True)
             self._retired.append(host)
             if fused not in self._tables:
                 self._tables[fused] = torch.empty_like(host, device=self._records[0][0][0].device)
             self._tables[fused].copy_(host, non_blocking=True)
+            if self.fused_only:
+                break
 
     def _stack_pairs(self, fused):
         import torch
@@ -417,6 +488,10 @@ class PreparedWeights:
     def select(self, fused, *, address_tables=True):
         if not self._valid:
             raise RuntimeError("weight update incomplete")
+        if self.fused_only and not fused:
+            raise ValueError("this backend requires planar GMM1")
+        if self.use_routed_n256 and not address_tables:
+            raise ValueError("N256 requires native EP32")
         if self.list_mode and not address_tables:
             if fused not in self._stacked:
                 self._stacked[fused] = self._stack_pairs(fused)
@@ -428,20 +503,23 @@ class PreparedWeights:
             first = planar
         return first, second, self._tables.get(fused)
 
-    def expert_views(self, expert=None, *, layout="planar"):
+    def expert_views(self, expert=None, *, layout=None):
         import torch
 
+        layout = layout or ("fused" if self.fused_only else "planar")
+        if self.fused_only and layout != "fused":
+            raise ValueError("no planar storage for fused-only experts")
         if layout not in ("planar", "fused"):
             raise ValueError("layout must be planar or fused")
         if expert is None:
             first = 2 if layout == "planar" else 0
             if not self.list_mode:
                 return self._records[0][first], self._records[0][1]
-            views = [self.expert_views(i) for i in range(self.count)]
+            views = [self.expert_views(i, layout=layout) for i in range(self.count)]
 
             def projection(index, key):
                 weights = [
-                    _nz_storage(record[index][0]) if record[index][0].dtype == torch.uint8 else view[key][0]
+                    _nz_storage(record[index][0]) if record[index][0].dtype == torch.uint8 and not self.use_routed_n256 else view[key][0]
                     for record, view in zip(self._records, views)
                 ]
                 return weights, [view[key][1] for view in views]
@@ -456,6 +534,8 @@ class PreparedWeights:
 
         views = {}
         for name, pair in zip(("l1", "l2", "planar_l1"), record):
+            if self.fused_only and name == "planar_l1":
+                continue
             weight, scale = pair
             single_nz = self.list_mode and weight.dtype == torch.uint8
             physical = _bound_weight(weight) if single_nz else weight
@@ -463,7 +543,7 @@ class PreparedWeights:
             slices = w, scale[i]
             if any(v.untyped_storage().data_ptr() != t.untyped_storage().data_ptr() for v, t in zip(slices, pair)):
                 raise RuntimeError("backend did not return a zero-copy expert view")
-            if w.dtype == torch.uint8:
+            if w.dtype == torch.uint8 and not self.use_routed_n256:
                 _check_fp4_weight_format(w, "exported expert view")
                 if single_nz and w is not physical:
                     w._megamoe_nz_owner = physical
@@ -486,13 +566,19 @@ class PreparedWeights:
     def commit_prepared_update(self):
         """Publish a complete externally ordered update to all weight representations."""
         self._check_bindings()
+        if self._pending and not self._copies_complete:
+            raise RuntimeError("retry all experts from the incomplete update before commit")
+        self._valid = False
+        if self._dirty_tables:
+            self._publish_tables()
+            self._dirty_tables = False
+        if self.use_routed_n256:
+            valid = _pack_panels(self._records, self._panels)
+            self._tables[True][6, 0].copy_(valid.to(self._tables[True].dtype) * self._panels.data_ptr())
         for fused, pairs in self._stacked.items():
             for dest, source in zip(pairs, self._stack_pairs(fused)):
                 for dst, src_tensor in zip(dest, source):
                     _copy_prepared(dst, src_tensor)
-        if self._dirty_tables:
-            self._publish_tables()
-            self._dirty_tables = False
         if self._retired:
             event = api.npu_api().Event()
             event.record(api.npu_api().current_stream(self._records[0][0][0].device))
@@ -528,6 +614,7 @@ class PreparedWeights:
             raise RuntimeError("retry all experts from the incomplete update")
         self._check_bindings()
         self._valid = False
+        self._copies_complete = False
         self._pending.update(indices)
         self._dirty_tables |= replace
         self._retired.extend(records)
@@ -557,7 +644,7 @@ class PreparedWeights:
 
                     src = (
                         _fp4_cast(_fp4_cast(_bound_weight(src), 2).clone(), 29)
-                        if src.dtype == torch.uint8
+                        if src.dtype == torch.uint8 and not self.use_routed_n256
                         else src.clone()
                     )
                     self._staged_aliases[interval] = src
@@ -565,13 +652,14 @@ class PreparedWeights:
                 staged.append((dst, src))
             for dst, src in staged:
                 _copy_prepared(dst, src)
+        self._copies_complete = True
         self.commit_prepared_update()
 
     @_mutation
     def update(self, l1, l2, *, input_layout="nd", planar_l1=None):
         if self.list_mode:
             return self.update_experts(range(self.count), l1, l2, input_layout=input_layout, planar_l1=planar_l1)
-        self._update([0], [_prepare(l1, l2, self.shared, input_layout, planar_l1)], False)
+        self._update([0], [_prepare(l1, l2, self.shared, input_layout, planar_l1, fused_only=self.fused_only)], False)
 
     @_mutation
     def update_experts(
@@ -590,13 +678,18 @@ class PreparedWeights:
         selected = list(experts if indices is _MISSING else indices)
         if not self.list_mode:
             raise ValueError("update_experts requires a list owner")
-        is_list, records = _records(l1, l2, self.shared, input_layout, planar_l1)
+        if self.use_routed_n256 and replace:
+            raise ValueError("N256 physical slots cannot be rebound")
+        is_list, records = _records(l1, l2, self.shared, input_layout, planar_l1,
+                                    fused_only=self.fused_only, tiled=self.use_routed_n256)
         if not is_list:
             raise ValueError("supply lists of changed expert tensors")
         self._update(selected, records, replace)
 
     @_mutation
     def refresh_gmm1(self, indices=None, experts=None, *, source_layout=None, source=None):
+        if self.fused_only:
+            raise ValueError("fused-only weights have no alternate GMM1 layout")
         if isinstance(indices, str):
             source, indices = indices, experts
         elif experts is not None:
@@ -628,5 +721,6 @@ class PreparedWeights:
         self.commit_prepared_update()
 
 
-def prepare_weights_for_mega_moe(l1_weights, l2_weights, *, shared=False, input_layout="nd", planar_l1=None):
-    return PreparedWeights(l1_weights, l2_weights, shared, input_layout, planar_l1)
+def prepare_weights_for_mega_moe(l1_weights, l2_weights, *, shared=False, input_layout="nd", planar_l1=None,
+                                 fused_only=False, use_routed_n256=False):
+    return PreparedWeights(l1_weights, l2_weights, shared, input_layout, planar_l1, fused_only, use_routed_n256)

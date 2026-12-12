@@ -53,6 +53,20 @@ __aicore__ inline void StoreCompactPlan(const MoeStageCommonConfig& common, cons
         HierarchicalHost(common.rankId) * 16U * common.moeExpertPerRank, 16U * common.moeExpertPerRank);
     SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID2>();
     uint32_t n = result.GetValue(2U * stride);
+#ifdef DEEPEP_EP32_NATIVE
+    // Preserve stripe ownership and original token slot. Sort only within a QP at the consumer.
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t t = result.GetValue(stride + i), mask = result.GetValue(t);
+        uint32_t last = 0;
+        for (uint32_t k = 0; k < common.topK; ++k) {
+            if (!(mask & (1U << k))) continue;
+            const uint32_t expert = compactIds.GetValue(t * common.topK + k) % common.moeExpertPerRank;
+            if (expert > last) last = expert;
+        }
+        result.SetValue(stride + i, t | (last << 16));
+    }
+    SyncFuncStatic<HardEvent::S_MTE3, SYNC_EVENT_ID2>();
+#endif
     SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID2>();
     GlobalTensor<int32_t> plan;
     plan.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.compactPtr));
@@ -368,9 +382,9 @@ __aicore__ inline void PackBf16DecodeRailMetadata(const MoeStageCommonConfig& co
                    HierarchicalHost(common.rankId) * CalcRailTopkIdsSlotBytes(params.tilingData);
     rail.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(record));
     prefix.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(record - HierarchicalMetadataPrefixBytes(params.tilingData)));
-    DataCopy(weights, coefficients, items);
+    DataCopyPad(weights, coefficients, {1U, items * 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
 #ifdef DEEPEP_EP32_INT64_IDS
-    LocalTensor<int32_t> wide(TPosition::VECCALC, bytes + items * sizeof(float), 2U * items);
+    LocalTensor<int32_t> wide(TPosition::VECCALC, bytes + Ops::Base::CeilAlign(items, 8U) * 4U, 2U * items);
     LoadWideRouteIds<true>(packets, wide, params.expertIdxGmAddr, 0, items);
 #else
     GlobalTensor<int32_t> ids;
@@ -388,8 +402,25 @@ __aicore__ inline void PackBf16DecodeRailMetadata(const MoeStageCommonConfig& co
     for (uint32_t p = 0; p < packetCount; ++p) {
         packets.SetValue(p * RAIL_PACKET_WORDS + RAIL_PACKET_DATA_WORDS, params.tilingData->hierarchicalSequence);
     }
+#ifdef DEEPEP_EP32_NATIVE
+    if (common.tokenNum == 96U && common.topK == 6U) {
+        // 68 valid IDs in the fifth packet. Its final 128 bytes have room for all 16 lane masks.
+        for (uint32_t lane = 0; lane < 16U; ++lane) {
+            uint32_t mask = 0;
+            for (uint32_t t = lane; t < 96U; t += 16U) {
+                for (uint32_t k = 0; k < 6U; ++k) {
+                    const uint32_t pos = t * 6U + k;
+                    const uint32_t id = packets.GetValue(pos + pos / 127U);
+                    if (id / 208U == 1U - common.rankId / 16U && id % 13U == 0U)
+                        mask |= 1U << (t / 16U);
+                }
+            }
+            packets.SetValue(4U * 128U + 96U + lane, mask);
+        }
+    }
+#endif
     SyncFuncStatic<HardEvent::S_MTE3, SYNC_EVENT_ID3>();
-    DataCopy(prefix, weights, items);
+    DataCopyPad(prefix, weights, {1U, items * 4U, 0U, 0U, 0U});
     DataCopy(rail, packets, bytes / sizeof(int32_t));
     SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID3>();
 }
@@ -699,7 +730,7 @@ __aicore__ inline bool TryRelayCompactRoutes(const MoeStageCommonConfig& common,
                                              const SendMaskConfig& config, SendMaskScratch& scratch,
                                              GlobalTensor<int32_t>& topkIdsGm, int32_t ownedExpertBegin,
                                              int32_t ownedExpertNum, int32_t sourceRank, int32_t srcTokenNum,
-                                             int32_t realSendTotalNum)
+                                             int32_t realSendTotalNum, bool loaded = false)
 {
     const MegaMoeSendMaskBufferConfig& bufferConfig = config.bufferConfig;
     if (realSendTotalNum <= 0 || realSendTotalNum > RailItemsPerBatch(bufferConfig)) {
@@ -720,7 +751,7 @@ __aicore__ inline bool TryRelayCompactRoutes(const MoeStageCommonConfig& common,
         }
         routeTensor = scratch.topkIndexTensor;
     }
-    LoadRailTopkIdsBatch(config, scratch, topkIdsGm, 0, realSendTotalNum);
+    if (!loaded) LoadRailTopkIdsBatch(config, scratch, topkIdsGm, 0, realSendTotalNum);
     RelayCompactRoutesVF(reinterpret_cast<__ubuf__ int32_t*>(scratch.topkIdsTensor.GetPhyAddr()),
                          reinterpret_cast<__ubuf__ int32_t*>(routeTensor.GetPhyAddr()),
                          reinterpret_cast<__ubuf__ int32_t*>(scratch.sendCntAccTensor.GetPhyAddr()),

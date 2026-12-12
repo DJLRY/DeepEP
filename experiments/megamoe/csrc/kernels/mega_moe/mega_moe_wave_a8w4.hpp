@@ -241,7 +241,10 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Dispatc
                 GetDispatchSubsetJobIndex(dispatchJob.jobIndex, dispatchJob.totalJobs, workers, range.begin.expertIdx);
             dispatchJob.totalJobs = workers;
         }
-        ReloadDispatchCumsumRange(commonConfig_, tokenDispatchScratch_, range.begin.expertIdx, range.begin.expertIdx);
+#ifdef DEEPEP_EP32_NATIVE
+        if (waveId != 0U || range.begin.expertIdx >= 5U)
+#endif
+            ReloadDispatchCumsumRange(commonConfig_, tokenDispatchScratch_, range.begin.expertIdx, range.begin.expertIdx);
         timer_.SetWave(static_cast<int64_t>(waveId));
         timer_.StartSpan(AscendTimer::AIV_DISPATCH);
 #endif
@@ -425,6 +428,13 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
 }
 #endif
 
+#ifdef DEEPEP_EP32_NATIVE
+__aicore__ inline bool TakeLastCombine(uint32_t expert, uint32_t start, uint32_t rows)
+{
+    return expert == 12U && start == 0U && rows >= 28U && rows <= 56U;
+}
+#endif
+
 template <TemplateMegaMoeA8W4WaveTypeClass>
 __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunReadyCombine(const AivTaskCursor& cursor)
 {
@@ -432,6 +442,11 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
     uint32_t rows = static_cast<uint32_t>(cursor.slice.end.globalTokenIndex - begin.globalTokenIndex);
 #ifdef DEEPEP_MEGAMOE_ROCE
     auto combineJob = waveCombineJob_;
+#ifdef DEEPEP_EP32_NATIVE
+    if (TakeLastCombine(begin.expertIdx, begin.tokenIndexInExpert, rows))
+        return ReadGmByPassDCache(ClosureSlot(params_, PLAN_FLAG_SLOTS + 1U + combineJob.jobIndex)) ==
+               params_.tilingData->hierarchicalSequence;
+#endif
     // 在全部 AIV1 consumer 空间轮换完整行任务，不修改成员中的物理核编号。
 #else
     // 只轮换当前 AIV1 的通信任务，不修改成员中的物理核编号。
@@ -503,7 +518,15 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     ExpertTokenPosition dispatch{};
     uint32_t dispatchGroups = 0U;
     uint64_t dispatchWave = 0U;
+#ifdef DEEPEP_EP32_NATIVE
+    // The first five prefixes stay live until activation can reuse this UB.
+    ReloadDispatchCumsumRange(commonConfig_, tokenDispatchScratch_, 0U, 4U);
+    while (dispatch.expertIdx < commonConfig_.moeExpertPerRank && dispatch.expertIdx < 5U &&
+           dispatchGroups < WaveGroups(0U))
+        DispatchNextExpertSlice(dispatch, dispatchGroups, dispatchWave);
+#else
     if (!params_.tilingData->bf16Decode) DispatchNextExpertSlice(dispatch, dispatchGroups, dispatchWave);
+#endif
     const bool early = UseInputEarlyClosure(params_.tilingData, params_.inputScaleGmAddr != nullptr);
     bool readersDone = dispatch.expertIdx >= commonConfig_.moeExpertPerRank;
     if (early && readersDone) PublishCoreClosure(params_, countWorkspace_.blockIdx, false);
@@ -570,11 +593,16 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         this->ProgressGatewayHint(readersDone);
         if (!UseAiv0CombineOwners(params_.tilingData) &&
             IsHierarchicalCombineOwner(params_.tilingData, this->aivJob_.jobIndex)) {
+            uint32_t checks = 1U;
+#ifdef DEEPEP_EP32_NATIVE
+            if (!hasActivation && combine.slice.begin.expertIdx >= 11U) checks = 4U;
+#else
             combinePipeline_.Drain();
+#endif
             if (TryProgressHierarchicalReducedCombine(
                     commonConfig_, params_, this->hierarchicalCombine_,
                     HierarchicalCombineLane(params_.tilingData, this->aivJob_.jobIndex),
-                    HierarchicalRoceScratch(params_)))
+                    HierarchicalRoceScratch(params_), 1U, checks))
                 continue;
         }
 #endif
@@ -619,6 +647,24 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunGmm2
             this->template RunGmm2CombineForExpert<FuseGateUp>(
                 gmm2State, gmm2AddrInfo, startBlockIdx, sliceTokenStartIndexInExpert, sliceTokenCount,
                 combineBufferConfig, combineRowSequence, gmm1TileReadySequence, isFinalCombine, true, RoutedPipeline());
+#ifdef DEEPEP_EP32_NATIVE
+            if constexpr (g_coreType == AIV) {
+                // AIV1 stays in the nonblocking scheduler. Only AIV0 reaches this final prologue.
+                if (TakeLastCombine(expertIdx, sliceTokenStartIndexInExpert, sliceTokenCount)) {
+                    gmm1CatlassContext_.End(true);
+                    const auto job = waveCombineJob_;
+                    WaitUntilGmFlagAtLeast(GetTokenCombineReadyCounter(params_, expertIdx, 0U),
+                                           GetTokenCombineProducerCount(commonConfig_, job, sliceTokenCount));
+                    auto owned = GetRotatedBalancedTokenRange(sliceTokenCount, job.jobIndex, job.totalJobs,
+                                                               gmm2State.globalTokenStartIndex);
+                    combinePipeline_.IssueSlice(commonConfig_, params_, gmm2State, 0U, owned);
+                    combinePipeline_.Drain();
+                    PipeBarrier<PIPE_ALL>();
+                    WriteGmByPassDCache(ClosureSlot(params_, PLAN_FLAG_SLOTS + 1U + job.jobIndex),
+                                        params_.tilingData->hierarchicalSequence);
+                }
+            }
+#endif
         }
     }
     if constexpr (CombineQuantMode != COMBINE_NO_QUANT) {

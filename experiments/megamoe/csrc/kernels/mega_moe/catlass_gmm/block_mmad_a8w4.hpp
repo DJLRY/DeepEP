@@ -15,6 +15,9 @@
 
 #include "kernels/mega_moe_common/catlass_gmm/resource.hpp"
 #include "a8w4_k_plan.hpp"
+#ifdef DEEPEP_EP32_NATIVE
+#include "kernels/mega_moe_common/common/mega_moe_utils.hpp"
+#endif
 #include "kernels/mega_moe_common/common/mega_moe_constants.hpp"
 #include "catlass/catlass.hpp"
 #include "catlass/coord.hpp"
@@ -190,11 +193,32 @@ public:
         l1MxScaleBListId = 0;
     }
 
+#ifdef DEEPEP_EP32_NATIVE
+    __gm__ int32_t* prefix = nullptr;
+    bool early512 = false;
+#endif
+#ifdef DEEPEP_EP32_N256
+    using CompactL1 = MegaMoeImpl::GmmKernel::CompactL1;
+    bool compact = false;
+    AscendC::LocalTensor<ElementA> compactA[6];
+    AscendC::LocalTensor<ElementB> compactB[6];
+    AscendC::LocalTensor<ElementMxScaleA> compactSA[2];
+    AscendC::LocalTensor<ElementMxScaleB> compactSB[6];
+#endif
     /// Construct
     CATLASS_DEVICE
     MegaMoeBlockMmadA8W4(MegaMoeResource& resource, uint32_t l1BufAddrStart = 0, bool activate = true)
     {
         // L1 map: B=0/384KiB, A=128/256KiB, SA=64/448KiB, SB=96/480KiB.
+#ifdef DEEPEP_EP32_N256
+        for (uint32_t i = 0; i < 6; ++i) {
+            compactB[i] = resource.l1Buf.template GetBufferByByte<ElementB>(i * 65536U);
+            compactA[i] = resource.l1Buf.template GetBufferByByte<ElementA>(CompactL1::a + i * 12288U);
+            compactSB[i] = resource.l1Buf.template GetBufferByByte<ElementMxScaleB>(CompactL1::sb + i * 2048U);
+        }
+        for (uint32_t i = 0; i < 2; ++i)
+            compactSA[i] = resource.l1Buf.template GetBufferByByte<ElementMxScaleA>(CompactL1::sa + i * 8192U);
+#endif
         uint32_t l1Offset = l1BufAddrStart;
         for (uint32_t i = 0; i < L1B_STAGES; i++) {
             // Assign L1/L0A/L0B space for each stages
@@ -393,11 +417,42 @@ public:
         }
 
         const auto kPlan = MegaMoeImpl::GmmKernel::MakeA8W4KPlan(mBlockActual, nBlockActual, allowDynamicB);
-        const uint32_t ka = kPlan.ka;
-        const uint32_t kb = kPlan.kb;
+        uint32_t ka = kPlan.ka, kb = kPlan.kb, stages = 2U, ready = AIV_SYNC_AIC_FLAG;
+#ifdef DEEPEP_EP32_NATIVE
+        if (prefix) {
+            ka = kb;
+            l1ScaleTileK = 512U;
+        }
+#endif
+#ifdef DEEPEP_EP32_N256
+        if (compact) {
+            ka = kb = l1ScaleTileK = 256U;
+            stages = CompactL1::stages;
+            ready = CompactL1::ready;
+        }
+#endif
         const uint32_t kL1Loop = CeilDiv(kBlockActual, kb);
         for (uint32_t kL1Idx = 0; kL1Idx < kL1Loop; ++kL1Idx) {
             const uint32_t kOffset = kL1Idx * kb;
+#ifdef DEEPEP_EP32_NATIVE
+            if (prefix && (kOffset == 0U || kOffset == 1024U || (early512 && kOffset == 512U))) {
+                const uint32_t slot = kOffset == 1024U ? 0U : early512 && !kOffset ? 2U : 1U;
+                MegaMoeImpl::WaitUntilGmFlagEquals(prefix + slot, slot == 0 ? 18 : slot == 1 ? 8 : 4);
+                AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
+                AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
+            }
+#endif
+#ifdef DEEPEP_EP32_N256
+            auto aBuffer = compact ? compactA[l1BListId] : l1ATensorList[l1AListId];
+            auto bBuffer = compact ? compactB[l1BListId] : l1BTensorList[l1BListId];
+            auto saBuffer = compact ? compactSA[l1MxScaleAListId] : l1MxScaleATensorList[l1MxScaleAListId];
+            auto sbBuffer = compact ? compactSB[l1BListId] : l1MxScaleBTensorList[l1MxScaleBListId];
+#else
+            auto aBuffer = l1ATensorList[l1AListId];
+            auto bBuffer = l1BTensorList[l1BListId];
+            auto saBuffer = l1MxScaleATensorList[l1MxScaleAListId];
+            auto sbBuffer = l1MxScaleBTensorList[l1MxScaleBListId];
+#endif
             const uint32_t kL1Actual = Min(kb, kBlockActual - kOffset);
             const uint32_t aStart = kOffset / ka * ka;
             const uint32_t aActual = Min(ka, kBlockActual - aStart);
@@ -413,20 +468,23 @@ public:
             if (kOffset == scaleStart) {
                 AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1MxScaleAListId]);
                 auto tensorL1MxScaleA =
-                    tla::MakeTensor(l1MxScaleATensorList[l1MxScaleAListId], scaleLayoutA, Arch::PositionL1{});
+                    tla::MakeTensor(saBuffer, scaleLayoutA, Arch::PositionL1{});
                 auto tensorL1MxScaleB =
-                    tla::MakeTensor(l1MxScaleBTensorList[l1MxScaleBListId], scaleLayoutB, Arch::PositionL1{});
+                    tla::MakeTensor(sbBuffer, scaleLayoutB, Arch::PositionL1{});
                 auto tileScaleA = GetTile(tensorMxScaleA, tla::MakeCoord(0, scaleStart / MX_SCALE_GROUP_NUM),
                                           tla::MakeShape(mBlockActual, scaleCount));
                 auto tileScaleB = GetTile(tensorMxScaleB, tla::MakeCoord(scaleStart / MX_SCALE_GROUP_NUM, 0),
                                           tla::MakeShape(scaleCount, nBlockActual));
                 copyGmToL1MxScaleA(tensorL1MxScaleA, tileScaleA);
-                copyGmToL1MxScaleB(tensorL1MxScaleB, tileScaleB);
+#ifdef DEEPEP_EP32_N256
+                if (!compact)
+#endif
+                    copyGmToL1MxScaleB(tensorL1MxScaleB, tileScaleB);
             }
 
             // Compact runtime shape uses the enlarged A slot without padding M to 256.
             auto tensorL1A =
-                tla::MakeTensor(l1ATensorList[l1AListId],
+                tla::MakeTensor(aBuffer,
                                 tla::MakeLayout<ElementA, LayoutTagL1A>(mL1Actual, RoundUp<MX_BASEK_FACTOR>(aActual)),
                                 Arch::PositionL1{});
             if (kOffset == aStart) {
@@ -437,24 +495,24 @@ public:
             }
 
             auto tensorL1B = tla::MakeTensor(
-                l1BTensorList[l1BListId], tla::MakeLayout<ElementB, LayoutTagL1B>(kb, nL1Actual), Arch::PositionL1{});
+                bBuffer, tla::MakeLayout<ElementB, LayoutTagL1B>(kb, nL1Actual), Arch::PositionL1{});
             // Only an incomplete 64-K MX group needs MTE2 padding after AIV0's store.
             // Aligned blocks wait on MTE1, leaving MTE2 free to prefetch A/scales.
             if (kL1Actual % MX_BASEK_FACTOR != 0U) {
-                AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE2>(AIV_SYNC_AIC_FLAG + l1BListId);
+                AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE2>(ready + l1BListId);
                 InitZeroInL1B(tensorL1B, tla::MakeShape(kL1Actual, nL1Actual));
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(L1A_STAGES + L1B_STAGES);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(L1A_STAGES + L1B_STAGES);
             } else {
-                AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIV_SYNC_AIC_FLAG + l1BListId);
+                AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(ready + l1BListId);
             }
             // One fence covers scale and A transfers at each K-window boundary.
             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(0);
             auto tensorL1MxScaleA =
-                tla::MakeTensor(l1MxScaleATensorList[l1MxScaleAListId], scaleLayoutA, Arch::PositionL1{});
+                tla::MakeTensor(saBuffer, scaleLayoutA, Arch::PositionL1{});
             auto tensorL1MxScaleB =
-                tla::MakeTensor(l1MxScaleBTensorList[l1MxScaleBListId], scaleLayoutB, Arch::PositionL1{});
+                tla::MakeTensor(sbBuffer, scaleLayoutB, Arch::PositionL1{});
             const uint32_t l0kOffset = kOffset - scaleStart;
             const uint32_t kL0Loop = CeilDiv<L0_TILE_K>(kL1Actual);
 
@@ -554,7 +612,7 @@ public:
                 l1AListId = (l1AListId + 1) % L1A_STAGES;
             }
             AscendC::CrossCoreSetFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIC_SYNC_AIV_FLAG + l1BListId);
-            l1BListId = (l1BListId + 1) % L1B_STAGES;
+            l1BListId = (l1BListId + 1) % stages;
             if (nextK == kBlockActual || nextK % l1ScaleTileK == 0U) {
                 AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1MxScaleAListId]);
                 l1MxScaleAListId = (l1MxScaleAListId + 1) % L1A_STAGES;

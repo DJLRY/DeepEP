@@ -64,8 +64,13 @@ HOST_DEVICE bool UseHierarchicalCombineReduction(const MegaMoeTilingData* t)
     return UseHierarchicalRoce(t);
 }
 
+#ifdef DEEPEP_EP32_NATIVE
+constexpr uint32_t HIERARCHICAL_COMBINE_QPS = 28U;
+constexpr uint32_t HIERARCHICAL_DISPATCH_QPS = 16U;
+#else
 constexpr uint32_t HIERARCHICAL_COMBINE_QPS = deepep::megamoe_config::COMBINE_QPS;
 constexpr uint32_t HIERARCHICAL_DISPATCH_QPS = deepep::megamoe_config::DISPATCH_QPS;
+#endif
 static_assert(HIERARCHICAL_DISPATCH_QPS <= HIERARCHICAL_COMBINE_QPS);
 constexpr uint32_t HIERARCHICAL_DISPATCH_WORKERS = deepep::megamoe_config::DISPATCH_WORKERS;
 constexpr uint32_t HIERARCHICAL_RANKS_PER_HOST = 16U;
@@ -99,6 +104,21 @@ enum class HierarchicalSignal : uint32_t {
 };
 
 constexpr uint32_t DISPATCH_PACKET_DATA = 480U;
+#ifdef DEEPEP_EP32_NATIVE
+constexpr uint32_t NATIVE_ROW = 11U * 512U;
+HOST_DEVICE uint64_t E0Offset(const MegaMoeTilingData* t, uint32_t source)
+{
+    return static_cast<uint64_t>(source + 1U) * t->numMaxTokensPerRank * NATIVE_ROW;
+}
+#endif
+HOST_DEVICE uint32_t PartialStride(uint32_t hidden)
+{
+#ifdef DEEPEP_EP32_NATIVE
+    return hidden + 8U;  // one epoch word, keep every GM row 32-byte aligned
+#else
+    return hidden;
+#endif
+}
 HOST_DEVICE uint32_t DispatchPacketCount(uint32_t bytes)
 {
     return (bytes + DISPATCH_PACKET_DATA - 1U) / DISPATCH_PACKET_DATA;
@@ -238,9 +258,13 @@ HOST_DEVICE bool IsHierarchicalCombineOwner(const MegaMoeTilingData* t, uint32_t
 // Host buffer sizing and device token partitioning must use the same job count.
 HOST_DEVICE uint32_t UnpermuteJobCount(const MegaMoeTilingData* t)
 {
+#ifdef DEEPEP_EP32_NATIVE
+    return t->blockAivNum;
+#else
     return UseHierarchicalRoce(t) && t->blockAivNum > HierarchicalSendJob()
                ? t->blockAivNum - HierarchicalCombineOwnerCount(t)
                : t->blockAivNum;
+#endif
 }
 
 HOST_DEVICE uint32_t UnpermuteJobIndex(const MegaMoeTilingData* t, uint32_t physicalJob)
@@ -353,9 +377,14 @@ HOST_DEVICE bool UsePacketizedGatewayCombine(const MegaMoeTilingData* t)
     return UseHierarchicalRoce(t);
 }
 
+#ifdef DEEPEP_EP32_NATIVE
+constexpr uint32_t GATEWAY_DATA_BYTES = DISPATCH_PACKET_DATA;
+#else
+constexpr uint32_t GATEWAY_DATA_BYTES = RAIL_PACKET_DATA_WORDS * sizeof(uint32_t);
+#endif
 HOST_DEVICE int64_t CalcGatewayCombinePacketRowBytes(int64_t hidden)
 {
-    return Ops::Base::CeilDiv(hidden * 2, static_cast<int64_t>(RAIL_PACKET_DATA_WORDS * sizeof(uint32_t))) *
+    return Ops::Base::CeilDiv(hidden * 2, static_cast<int64_t>(GATEWAY_DATA_BYTES)) *
            RAIL_PACKET_BYTES;
 }
 
@@ -382,9 +411,11 @@ HOST_DEVICE int64_t CalcGatewayCombineReadyUbBytes(const MegaMoeTilingData* t)
     return t->topK * (CalcGatewayCombinePacketRowBytes(t->h) / RAIL_PACKET_BYTES) * ALIGN_32 + ALIGN_32;
 }
 
-HOST_DEVICE int64_t CalcGatewayCombineReduceUbBytes(const MegaMoeTilingData* t)
+HOST_DEVICE int64_t CalcGatewayCombineReduceUbBytes(const MegaMoeTilingData* t, bool native = false)
 {
-    const int64_t reduceBytes = CalcGatewayCombineInputUbRowBytes(t) * 2U + CalcGatewayCombineSumUbBytes(t) +
+    const int64_t input = native ? DispatchPacketCount(t->h * 2U) * RAIL_PACKET_BYTES * 6U
+                                 : CalcGatewayCombineInputUbRowBytes(t) * 2U;
+    const int64_t reduceBytes = input + CalcGatewayCombineSumUbBytes(t) +
                                 Ops::Base::CeilAlign(static_cast<int64_t>(t->topK) * 4, ALIGN_32);
     const int64_t readyBytes = CalcGatewayCombineReadyUbBytes(t);
     // Readiness and reduction run sequentially in the same drained main UB.

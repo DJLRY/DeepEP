@@ -122,6 +122,9 @@ struct DispatchRow {
 
 #endif
 struct DispatchCopyProgress {
+#ifdef DEEPEP_EP32_NATIVE
+    uint32_t e0Rank = 32U;
+#endif
     uint32_t issuedRows = 0U;
     int32_t pendingRow = -1;
 };
@@ -293,10 +296,21 @@ __aicore__ inline void IssueDispatchRow(const TokenDispatchConfig& context, cons
                                         TokenDispatchScratch<ActivationType>& scratch, DispatchCopyProgress& progress,
                                         const DispatchRow& row)
 {
-    const int32_t bufferCount = context.bufferConfig.bufferCount;
+    int32_t bufferCount = context.bufferConfig.bufferCount;
     GlobalTensor<ActivationType> remoteRankGlobalTensor;
     GM_ADDR payload;
     GM_ADDR packetPayload = nullptr;
+#ifdef DEEPEP_EP32_NATIVE
+    if (progress.e0Rank < 32U && bufferCount > 2) bufferCount = 2;
+    if (progress.e0Rank < 32U && row.source % 16U != progress.e0Rank % 16U) {
+        payload = params.peermemInfo.dispatchPacketPtr + E0Offset(params.tilingData, row.source);
+        packetPayload = payload;
+        LocalTensor<int32_t> tails(TPosition::VECCALC,
+            params.tilingData->roceScratchUbOffset + HIERARCHICAL_ROCE_UB_BYTES, 12U * 8U);
+        AcquireRoutePackets(payload + (row.route / params.tilingData->topK) * NATIVE_ROW, 11U,
+                            params.tilingData->hierarchicalSequence, tails);
+    } else
+#endif
     if (UseHierarchicalRoce(params.tilingData) && winRankAddr[row.source] == nullptr) {
         const uint64_t relayOffset = params.peermemInfo.relayPayloadPtr - params.peermemInfo.rankSyncInWorldPtr;
         payload = winRankAddr[HierarchicalGateway(row.source)] + relayOffset;
@@ -393,6 +407,9 @@ __aicore__ inline void DrainDispatchCopyBuffers(const TokenDispatchConfig& conte
 {
 #endif
     uint32_t bufferCount = context.bufferConfig.bufferCount;
+#ifdef DEEPEP_EP32_NATIVE
+    if (progress.e0Rank < 32U && bufferCount > 2U) bufferCount = 2U;
+#endif
     if (progress.pendingRow >= 0) {
         StoreDispatchTokenAndMetaInfo<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
             context, params, scratch, (progress.issuedRows - 1U) % bufferCount, progress.pendingRow);
@@ -552,6 +569,9 @@ __aicore__ inline int32_t DispatchRankTokens(const TokenDispatchConfig& context,
     int32_t processed = 0;
     const int32_t rowCount = segmentMatchOrdinalEnd - segmentMatchOrdinalBegin;
 #ifdef DEEPEP_MEGAMOE_ROCE
+#ifdef DEEPEP_EP32_NATIVE
+    if (localExpertId == 0U) progress.e0Rank = common.rankId;
+#endif
     if (UseHierarchicalRoce(params.tilingData) && !winRankAddr[remoteRankIdx]) {
         ObserveDispatchGateway(params, remoteRankIdx, scratch);
         if (!(scratch.gatewayReady & (1U << (remoteRankIdx % HIERARCHICAL_RANKS_PER_HOST)))) {
@@ -1049,7 +1069,9 @@ __aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfi
     if constexpr (g_coreType == AIC) {
         return;
     }
-#ifdef DEEPEP_MEGAMOE_ROCE
+#ifdef DEEPEP_EP32_NATIVE
+    if (GetSubBlockIdx() != 1U || countWorkspace.blockIdx != 20U) return;
+#elif defined(DEEPEP_MEGAMOE_ROCE)
     if (countWorkspace.shared ? (GetSubBlockIdx() != 0U || countWorkspace.blockIdx != 0U) : GetSubBlockIdx() != 1U)
         return;
 #else
@@ -1061,10 +1083,14 @@ __aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfi
     uint32_t rawCountElementCount = common.worldSize * common.moeExpertPerRank;
     // 每次重新准备输入路由都失效缓存。不能仅靠 expertId，否则重复 launch 可能复用旧计数。
     scratch.peerRowLimitsCache = {};
+#ifdef DEEPEP_EP32_NATIVE
+    const uint32_t expectEpoch = ((params.tilingData->hierarchicalSequence >> params.tilingData->arena.domainBits) & 127U) | 128U;
+#else
     __gm__ int32_t* launchCountSlot0 =
         reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES);
     int32_t expectEpoch = (ReadGmByPassDCache(launchCountSlot0) & 0x7F) | 0x80;
-#ifdef DEEPEP_MEGAMOE_ROCE
+#endif
+#if defined(DEEPEP_MEGAMOE_ROCE) && !defined(DEEPEP_EP32_NATIVE)
     if (countWorkspace.shared) {
         LoadGatheredRouteCounts(common, params, scratch);
     } else
@@ -1185,6 +1211,17 @@ __aicore__ inline void ExportCompactExpertTokenCounts(const MoeStageCommonConfig
     DataCopyPad(expertTokenNumsOut, scratch.expertTokenNumsOutTensor,
                 {1U, common.moeExpertPerRank * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U});
     SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID2>();
+#ifdef DEEPEP_EP32_ACCUMULATE
+    GlobalTensor<int32_t> totals;
+    totals.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.tilingData->cumulative));
+    auto prior = scratch.cumsumInfoTensor;
+    DataCopyPad(prior, totals, {1U, common.moeExpertPerRank * 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+    SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID2>();
+    Add(prior, prior, scratch.expertTokenNumsOutTensor, common.moeExpertPerRank);
+    SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID2>();
+    DataCopyPad(totals, prior, {1U, common.moeExpertPerRank * 4U, 0U, 0U, 0U});
+    SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID2>();
+#endif
 }
 
 }  // namespace MegaMoeImpl

@@ -14,6 +14,16 @@ using namespace AscendC;
 __aicore__ inline void PackGatewayCombineRow(LocalTensor<uint32_t> packed, GlobalTensor<uint32_t> source,
                                              uint32_t rowBytes, uint32_t sequence, TEventID event)
 {
+#ifdef DEEPEP_EP32_NATIVE
+    // H5120: 21 complete 480-byte fragments and 160 bytes in the last packet.
+    DataCopy(packed, source, DataCopyParams{21U, 15U, 0U, 1U});
+    DataCopy(packed[21U * RAIL_PACKET_WORDS], source[21U * 120U], 40U);
+    SetFlag<HardEvent::MTE2_S>(event);
+    WaitFlag<HardEvent::MTE2_S>(event);
+    for (uint32_t i = 1; i <= 22; ++i) packed.SetValue(i * RAIL_PACKET_WORDS - 1U, sequence);
+    SetFlag<HardEvent::S_MTE3>(event);
+    WaitFlag<HardEvent::S_MTE3>(event);
+#else
     constexpr uint32_t dataBytes = RAIL_PACKET_DATA_WORDS * sizeof(uint32_t);
     const uint32_t full = rowBytes / dataBytes;
     const uint32_t tail = rowBytes % dataBytes;
@@ -36,21 +46,22 @@ __aicore__ inline void PackGatewayCombineRow(LocalTensor<uint32_t> packed, Globa
     }
     SetFlag<HardEvent::MTE2_MTE3>(event);
     WaitFlag<HardEvent::MTE2_MTE3>(event);
+#endif
 }
 
 // Compact MTE2 skips each marker, producing consecutive BF16 values. Its final
 // block also copies unused tail bytes; the input slot reserves a full packet-row
 // stride, while Cast/reduction consume exactly hidden elements.
 __aicore__ inline void LoadGatewayCombineRow(LocalTensor<bfloat16_t> input, GlobalTensor<bfloat16_t> rows, uint64_t row,
-                                             uint32_t hidden)
+                                             uint32_t hidden, uint32_t count = 1U)
 {
     const uint32_t rowBytes = CalcGatewayCombinePacketRowBytes(hidden);
     GlobalTensor<uint32_t> source;
     source.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(rows.GetPhyAddr(0U)) +
                            row * (rowBytes / sizeof(uint32_t)));
     DataCopyPad<uint32_t, PaddingMode::Compact>(input.template ReinterpretCast<uint32_t>(), source,
-                                                {static_cast<uint16_t>(rowBytes / RAIL_PACKET_BYTES),
-                                                 RAIL_PACKET_DATA_WORDS * sizeof(uint32_t), sizeof(uint32_t), 0U, 0U},
+                                                {static_cast<uint16_t>(count * rowBytes / RAIL_PACKET_BYTES),
+                                                 GATEWAY_DATA_BYTES, RAIL_PACKET_BYTES - GATEWAY_DATA_BYTES, 0U, 0U},
                                                 {false, 0U, 0U, 0U});
 }
 }  // namespace MegaMoeImpl

@@ -112,6 +112,18 @@ def expert_forward(x, w1, w2, activation_clamp=None, route_weights=None):
     return bf16(quantized @ w2.T)
 
 
+def native_stair(rank, batch, draft=False):
+    """Deterministic two-host FP8 fixture, returning raw E4M3 codes, E8M0 bytes, IDs and weights."""
+    local, k = (4, 3) if draft else (13, 6)
+    u = np.arange(batch * k, dtype=np.int32).reshape(batch, k) + rank * (batch * k + 1)
+    ids = (u % 32) * local + (u // 32) % local
+    rng = np.random.default_rng(20261029 + 1009 * rank + batch)
+    x = rng.normal(0, 0.2, (batch, 5120)).astype(np.float32)
+    weights = rng.random((batch, k), dtype=np.float32)
+    weights /= np.abs(weights).sum(1, keepdims=True)
+    return (*quantize_input(x), ids, weights * 1.5)
+
+
 def local_reference(x, indices, weights, l1, l2, first_expert, activation_clamp=None):
     """One rank's contribution to one source rank. l1/l2 contain local experts only."""
     result = np.zeros_like(x, dtype=np.float32)

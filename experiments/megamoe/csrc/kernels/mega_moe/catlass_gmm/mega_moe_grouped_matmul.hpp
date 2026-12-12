@@ -59,14 +59,14 @@ class A8W4MatmulPipeline {
 
     struct Cube : Mmad {
         __aicore__ inline Cube(Resource& resource) : Mmad(resource, 0, false) {}
-        __aicore__ inline void Begin()
+        __aicore__ inline void Begin(uint32_t depth)
         {
             this->Activate();
-            for (uint16_t i = 0; i < 2; ++i) {
+            for (uint16_t i = 0; i < depth; ++i) {
                 AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(8 + i);
             }
         }
-        __aicore__ inline void End(bool outputDrained)
+        __aicore__ inline void End(bool outputDrained, uint32_t depth)
         {
             // Finish GM stores before the base restores the MM layout and the next slice reuses L0C.
             if (!outputDrained) {
@@ -83,14 +83,14 @@ class A8W4MatmulPipeline {
             : params{L1{}, tla::MakeLayout<W, LayoutB>(uint32_t{}, uint32_t{}), false, resource}, op(params, false)
         {
         }
-        __aicore__ inline void Begin()
+        __aicore__ inline void Begin(uint32_t depth)
         {
             op.Activate();
         }
-        __aicore__ inline void End(bool /*outputDrained*/)
+        __aicore__ inline void End(bool /*outputDrained*/, uint32_t depth)
         {
             // Consume the final free-buffer tokens before another slice reuses the flags/L1.
-            for (uint16_t i = 0; i < 2; ++i) {
+            for (uint16_t i = 0; i < depth; ++i) {
                 AscendC::CrossCoreWaitFlag<4, PIPE_MTE3>(8 + i);
             }
             op.Deactivate();
@@ -107,6 +107,10 @@ class A8W4MatmulPipeline {
     } addr_;
     GM_ADDR output_ = nullptr;
     bool active_ = false;
+    uint32_t depth_ = 2;
+#ifdef DEEPEP_EP32_N256
+    GM_ADDR panel_ = nullptr;
+#endif
 #ifdef DEEPEP_MEGAMOE_ROCE
     bool bypassWeight_ = false;
 #endif
@@ -155,6 +159,23 @@ public:
                         ((config.k == 3584U && config.n == 2560U) || (config.k == 1280U && config.n == 3584U) ||
                          (config.k == 5120U && config.n == 4608U) || (config.k == 2304U && config.n == 5120U));
 #endif
+#ifdef DEEPEP_EP32_N256
+        // AIC and its AIV0 switch only at the same problem boundary, after all old credits return.
+        const bool compact = addr.panel && config.m >= 33U && config.m <= 48U &&
+                             ((config.n == 4608U && config.k == 5120U) ||
+                              (config.n == 5120U && config.k == 2304U));
+        uint32_t depth = compact ? CompactL1::stages : 2U;
+        if (depth != depth_) End();
+        depth_ = depth;
+        panel_ = compact ? addr.panel : nullptr;
+        if constexpr (g_coreType == AscendC::AIC) block_.compact = compact;
+#endif
+#ifdef DEEPEP_EP32_NATIVE
+        if constexpr (g_coreType == AscendC::AIC) {
+            block_.prefix = config.k == 2304U && config.m <= 128U ? addr.activationToGmm2Flag : nullptr;
+            block_.early512 = addr.expert >= 11U && config.m >= 33U && config.m <= 48U;
+        }
+#endif
         config_.m = config.m;
         config_.n = config.n;
         config_.k = config.k;
@@ -162,7 +183,11 @@ public:
         addr_ = {addr.aGlobal, addr.bGlobal, addr.aScaleGlobal, addr.bScaleGlobal};
         output_ = output;
         if constexpr (g_coreType == AscendC::AIV) {
+#ifdef DEEPEP_EP32_N256
+            block_.params.layoutPrologueB = tla::MakeLayout<W, LayoutB>(config.k, 256U);
+#else
             block_.params.layoutPrologueB = tla::MakeLayout<W, LayoutB>(config.k, config.n);
+#endif
         }
     }
 
@@ -174,7 +199,7 @@ public:
             }
         }
         if (!active_) {
-            block_.Begin();
+            block_.Begin(depth_);
             active_ = true;
         }
     }
@@ -183,7 +208,7 @@ public:
     __aicore__ inline void End(bool outputDrained = false)
     {
         if (active_) {
-            block_.End(outputDrained);
+            block_.End(outputDrained, depth_);
             active_ = false;
         }
     }
@@ -209,7 +234,17 @@ protected:
     __aicore__ inline void DequantizeWeight(uint32_t weightN, uint32_t rows, uint32_t cols)
     {
 #ifdef DEEPEP_MEGAMOE_ROCE
-        auto b = Tensor<W>(addr_.bGlobal, block_.params.layoutPrologueB, bypassWeight_);
+        auto base = addr_.bGlobal;
+#ifdef DEEPEP_EP32_N256
+        if (panel_) {
+            block_.op.Compact(base + weightN * (config_.k / 2U), panel_, weightN / 256U,
+                              config_.k, block_.params);
+            return;
+        }
+        base += (weightN / 256U) * 256U * (config_.k / 2U);
+        weightN %= 256U;
+#endif
+        auto b = Tensor<W>(base, block_.params.layoutPrologueB, bypassWeight_);
 #else
         auto b = Tensor<W>(addr_.bGlobal, block_.params.layoutPrologueB);
 #endif

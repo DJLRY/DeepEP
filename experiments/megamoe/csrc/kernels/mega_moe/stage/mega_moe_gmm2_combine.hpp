@@ -266,7 +266,12 @@ struct WaveCombineScratch {
 constexpr uint32_t WAVE_COMBINE_MIN_ROW_BUFFER_COUNT = 2U;
 constexpr uint32_t WAVE_COMBINE_STEADY_ROW_BUFFER_COUNT = 1U;
 constexpr uint32_t WAVE_COMBINE_MAX_ROW_BUFFER_COUNT = 6U;
+#ifdef DEEPEP_EP32_NATIVE
+// [128,172) KiB is disjoint from gateway reduction, metadata and the direct Cube slot.
+constexpr uint32_t WAVE_COMBINE_UB_BASE = 128U * 1024U;
+#else
 constexpr uint32_t WAVE_COMBINE_UB_BASE = 64U * 1024U;
+#endif
 // [64 KiB, 184 KiB) is dedicated to the Combine row ring and quant scratch.
 // The ready scan starts at 184 KiB, so adaptive row buffers must stay below it.
 constexpr uint32_t WAVE_COMBINE_UB_LIMIT = 184U * 1024U;
@@ -552,6 +557,9 @@ __aicore__ inline void WaitForGmm2InputReady(const GMMAddrInfo& gmmAddrInfo, con
     if constexpr (IsShared) {
         return;
     }
+#ifdef DEEPEP_EP32_NATIVE
+    if (config.m <= 128U) return;  // The Cube K loop acquires the activation and scale prefixes.
+#endif
     if constexpr (Config::IS_WAVE_FLAG_GRAINED) {
         uint32_t waveIdx = mLoc / L1_TILE_M_256;
         uint32_t waveStart = waveIdx * L1_TILE_M_256;
@@ -1019,6 +1027,12 @@ __aicore__ inline void UpdateMoeExpertGmm2GlobalBuffer(const GmmExecutionConfig&
     uint64_t tokenHiddenDim = static_cast<uint64_t>(Get<K_VALUE>(state.problemShape));
     uint64_t globalTokenStartIndex = static_cast<uint64_t>(state.globalTokenStartIndex) + rowOffsetInExpert;
     uint32_t expertMGroupOffset = rowOffsetInExpert / L1_TILE_M_256;
+#ifdef DEEPEP_EP32_NATIVE
+    gmmAddrInfo.expert = state.expertIdx;
+#ifdef DEEPEP_EP32_N256
+    gmmAddrInfo.panel = weights.panels ? weights.panels + state.expertIdx * 573504U + 368672U : nullptr;
+#endif
+#endif
     uint64_t activationOutputWidth = gmm1OutputDim / ACTIVATION_N_HALF;
     uint64_t activationScaleWidth =
         Ops::Base::CeilDiv(activationOutputWidth, static_cast<uint64_t>(MXFP_DIVISOR_SIZE)) * MXFP_MULTI_BASE_SIZE;

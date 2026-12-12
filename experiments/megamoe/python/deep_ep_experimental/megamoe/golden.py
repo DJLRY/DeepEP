@@ -30,7 +30,7 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
 
     if world <= 0 or config["model"]["num_experts"] % world:
         raise ValueError("Global experts must divide positive EP size")
-    if input_kind not in ("bf16", "fp8") or routing not in ("balanced", "random", "skewed", "random-balanced"):
+    if input_kind not in ("bf16", "fp8") or routing not in ("balanced", "random", "skewed", "random-balanced", "stair"):
         raise ValueError("Invalid Golden input/routing")
     token_indices(bs, check_tokens)
     # 权重/输入或参考算法变化自动失效；编译参数、性能轮数不影响 Golden。
@@ -141,10 +141,16 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
     counts = np.zeros(model["num_experts"], dtype=np.int64)
     sources = {}
     for source in range(world):
-        x, ids, weights = inputs(config, source, bs, spec["routing"], world=world)
+        if spec["routing"] == "stair":
+            from .reference import native_stair
+
+            codes, scales, ids, weights = native_stair(source, bs, local == 4)
+        else:
+            x, ids, weights = inputs(config, source, bs, spec["routing"], world=world)
         counts += np.bincount(ids.ravel(), minlength=len(counts))
         if source in ranks:
-            sources[source] = (dequantize_input(*quantize_input(x[selected])), ids[selected], weights[selected])
+            quantized = (codes[selected], scales[selected]) if spec["routing"] == "stair" else quantize_input(x[selected])
+            sources[source] = (dequantize_input(*quantized), ids[selected], weights[selected])
         if source == 0 or (source + 1) % 8 == 0:
             print(f"[GOLDEN] BS={bs} input/counts source={source + 1}/{world}", flush=True)
     x = np.concatenate([sources[rank][0] for rank in ranks])

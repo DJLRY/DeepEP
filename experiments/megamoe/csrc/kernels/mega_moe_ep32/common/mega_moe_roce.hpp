@@ -10,9 +10,9 @@
 
 namespace MegaMoeImpl {
 
-// QP0 belongs to SHMEM's default collectives. g0..g7 AIV1 own Dispatch QP1..8.
-// Combine transfers QP1..8 to g0..g7 AIV0
-// after the input barrier, with reduction deferred until their prologues end.
+// QP0 belongs to SHMEM. Native AIV1 owns QP(group+1) across both phases:
+// groups 0..15 send input and groups 0..27 return partials. Ordinary EP32
+// retains its own dispatch and combine assignment.
 // Explicit qpIndex arguments refer to the caller's exclusive owner in this phase.
 constexpr uint32_t MEGAMOE_ROCE_QP_INDEX = 1U;
 constexpr uint32_t MEGAMOE_ROCE_EVENT_ID = 7U;
@@ -26,7 +26,13 @@ constexpr uint64_t MEGAMOE_ROCE_CYCLES_PER_US = 50U;
 constexpr uint64_t MEGAMOE_ROCE_CYCLES_PER_US = 1000U;
 #endif
 constexpr uint64_t MEGAMOE_ROCE_PROGRESS_INTERVAL_CYCLES = 1000U * MEGAMOE_ROCE_CYCLES_PER_US;
-constexpr uint64_t MEGAMOE_ROCE_WAIT_TIMEOUT_CYCLES = 60ULL * 1000U * 1000U * MEGAMOE_ROCE_CYCLES_PER_US;
+#ifdef DEEPEP_EP32_NATIVE
+constexpr uint64_t MEGAMOE_ROCE_WAIT_SECONDS = 300;
+#else
+constexpr uint64_t MEGAMOE_ROCE_WAIT_SECONDS = 60;
+#endif
+constexpr uint64_t MEGAMOE_ROCE_WAIT_TIMEOUT_CYCLES =
+    MEGAMOE_ROCE_WAIT_SECONDS * 1000000U * MEGAMOE_ROCE_CYCLES_PER_US;
 
 __aicore__ inline uint32_t RoceTryProgress(uint32_t peer, __ubuf__ uint8_t* scratch,
                                            uint32_t qpIndex = MEGAMOE_ROCE_QP_INDEX)

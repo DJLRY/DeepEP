@@ -23,7 +23,7 @@ public:
     {
         if (!initialized_) {
             slots_ = params.tilingData->bf16Decode ? 4U : 2U;
-            buffers_ = slots_ == 4U ? InitWaveCombineBuffers<COMBINE_NO_QUANT, false, 4U>(common, scratch_, true)
+            buffers_ = slots_ == 4U ? InitWaveCombineBuffers<COMBINE_NO_QUANT, true, 4U>(common, scratch_, true)
                                     : InitWaveCombineBuffers<COMBINE_NO_QUANT, false, 2U>(common, scratch_, true);
             initialized_ = true;
         }

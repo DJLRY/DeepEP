@@ -77,5 +77,40 @@ __simd_vf__ inline void AccumulateGatewayCombineRowVF(__ubuf__ bfloat16_t* input
     }
 }
 
+#ifdef DEEPEP_EP32_NATIVE
+// Shared by gateway return and local unpermute. A scatter mask stays on the row-by-row path.
+__aicore__ inline uint32_t ConsecutiveSlots(uint32_t mask, uint32_t& start)
+{
+    if (!mask) return 0;
+    while (!(mask & 1U)) { mask >>= 1U; ++start; }
+    uint32_t rows = 0;
+    while (mask & 1U) { mask >>= 1U; ++rows; }
+    return mask ? 0U : rows;
+}
+
+__simd_vf__ inline void SumConsecutiveVF(__ubuf__ bfloat16_t* input, __ubuf__ float* weights,
+                                         __ubuf__ float* output, uint32_t rows, uint32_t stride)
+{
+    using namespace AscendC::Reg;
+    auto active = CreateMask<float, MaskPattern::ALL>();
+    for (uint32_t i = 0; i < 5120U; i += AscendC::GetVecLen() / sizeof(float)) {
+        RegTensor<float> sum, value, weight;
+        RegTensor<bfloat16_t> raw;
+        for (uint32_t r = 0; r < rows; ++r) {
+            AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(weight, weights + r);
+            AscendC::Reg::DataCopy<bfloat16_t, LoadDist::DIST_UNPACK_B16>(raw, input + r * stride + i);
+            AscendC::Reg::Cast<float, bfloat16_t, GATEWAY_COMBINE_CAST_TO_FP32>(value, raw, active);
+            if (!r) {
+                Mul(sum, value, weight, active);
+            } else {
+                Mul(value, value, weight, active);
+                Add(sum, sum, value, active);
+            }
+        }
+        StoreAlign(output + i, sum, active);
+    }
+}
+#endif
+
 }  // namespace MegaMoeImpl
 #endif
