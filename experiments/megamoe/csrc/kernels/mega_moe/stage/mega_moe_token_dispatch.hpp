@@ -319,7 +319,8 @@ __aicore__ inline void ProgressPushedRow(const TokenDispatchConfig& context, con
         }
         GlobalTensor<uint8_t> source;
         source.SetGlobalBuffer(src);
-        DataCopy(buf, source, self ? 5280U : NATIVE_ROW);
+        // Direct RoCE rows need only the payload. The last 32 B contain the independent SQ fence.
+        DataCopy(buf, source, self ? 5280U : direct ? NATIVE_ROW - 32U : NATIVE_ROW);
         SetFlag<HardEvent::MTE2_S>(event);
         q.reading |= bit;
         if (submit) return;

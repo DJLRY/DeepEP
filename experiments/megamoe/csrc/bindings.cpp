@@ -14,7 +14,7 @@ namespace py = pybind11;
 PYBIND11_MODULE(_C, module)
 {
     using deepep::megamoe::Plan;
-    module.attr("api_protocol") = 19;
+    module.attr("api_protocol") = 20;  // EP32 N256 scale panel layout and expert stride
     module.def("_ep32_gate", &deepep::megamoe_ep32::benchmark_gate);
     module.def("_ep32_native_bytes", &deepep::megamoe_ep32::native_bytes);
     module.def("_ep32_layout", &deepep::megamoe_ep32::layout);

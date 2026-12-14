@@ -356,7 +356,8 @@ def _signature(record):
 
 
 # Each K512 keeps its 4-bit stride even in 2-bit mode. The final K256 is half a block.
-_PANEL_BYTES = 64 + (4608 * 5120 + 5120 * 2304) // 64
+_GMM1_PANEL_BYTES = 32 + 4608 * 5120 // 64
+_PANEL_BYTES = _GMM1_PANEL_BYTES + 32 + 5120 * 2304 // 64
 
 
 def _pack_panels(records, panels, indices):
@@ -386,7 +387,7 @@ def _pack_panels(records, panels, indices):
                 slots[:, start * 128:end * 128].copy_(packed.reshape(n // 256, -1))
             panel = panel[32 + raw.numel() // 2:]
     # Eligibility is layer-wide, including experts outside a partial update.
-    return (panels[:, 2] & panels[:, 32 + 4608 * 80 + 2]).all()
+    return (panels[:, 2] & panels[:, _GMM1_PANEL_BYTES + 2]).all()
 
 
 class PreparedWeights:

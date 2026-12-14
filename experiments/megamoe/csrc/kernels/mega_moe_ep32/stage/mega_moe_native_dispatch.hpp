@@ -45,12 +45,14 @@ __aicore__ inline void PushRow(const Params& p, GM_ADDR* peers, LocalTensor<uint
     const uint64_t offset = mem.dispatchPacketPtr - mem.rankSyncInWorldPtr + E0Offset(p.tilingData, source) + t * NATIVE_ROW;
     GlobalTensor<uint8_t> src, dst;
     src.SetGlobalBuffer((rank == source ? mem.dispatchPacketPtr : mem.relayPayloadPtr) + t * NATIVE_ROW);
-    DataCopy(row, src, NATIVE_ROW);
     if (source != rank && t + 16U >= p.tilingData->bs) {
         // The last SQ fence can still be in flight. Restore the eleventh MTE packet tail.
+        DataCopyPad(row, src, {1U, NATIVE_ROW - 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
         SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID3>();
         row.ReinterpretCast<uint32_t>().SetValue(NATIVE_ROW / 4U - 1U, p.tilingData->hierarchicalSequence);
         SyncFuncStatic<HardEvent::S_MTE3, SYNC_EVENT_ID3>();
+    } else {
+        DataCopy(row, src, NATIVE_ROW);
     }
     SyncFuncStatic<HardEvent::MTE2_MTE3, SYNC_EVENT_ID3>();
     for (uint32_t r = 0; targets; ++r, targets >>= 1U) {

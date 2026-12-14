@@ -100,6 +100,11 @@ constexpr uint32_t ACTIVATION_N_HALF = 2U;
 constexpr uint32_t GMM1_FUSED_TILE_N = L1_TILE_N / ACTIVATION_N_HALF;
 // W4A8 的 host wave 预算和 device Dispatch 共用同一实际每卡 BS 边界。
 constexpr uint32_t W4A8_SMALL_BATCH_MAX_TOKENS = 256U;
+#ifdef DEEPEP_EP32_N256
+// One 32-byte header per projection, one 4-bit slot per K32 scale.
+constexpr uint32_t N256_GMM1_PANEL_BYTES = 32U + 4608U * 5120U / 64U;
+constexpr uint32_t N256_EXPERT_PANEL_BYTES = N256_GMM1_PANEL_BYTES + 32U + 5120U * 2304U / 64U;
+#endif
 }  // namespace DEEPEP_MEGAMOE_IMPL_NAMESPACE
 
 #endif  // MEGA_MOE_CONSTANTS_H

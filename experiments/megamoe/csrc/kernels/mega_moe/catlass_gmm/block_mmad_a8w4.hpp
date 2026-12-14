@@ -391,6 +391,8 @@ public:
         const auto layoutC = tla::MakeLayoutL0C(m, 128U);
         const auto layoutL0A = tla::MakeLayout<ElementL0A, LayoutTagL0A>(m, 256U);
         const auto layoutL0B = tla::MakeLayout<ElementB, LayoutTagL0B>(256U, 128U);
+        const auto fullSB = tla::MakeMxScaleLayout<ElementMxScaleB, LayoutTagL1MxScaleB, true>(16U, 256U);
+        const auto tailSB = tla::MakeMxScaleLayout<ElementMxScaleB, LayoutTagL1MxScaleB, true>(8U, 256U);
         uint32_t first = 0;
         while (first < Steps) {
             // Acquire the published prefix before reading either activations or scales.
@@ -418,20 +420,19 @@ public:
                 WaitFlag<HardEvent::MTE1_MTE2>(slot);
                 loadA(la, data);
                 SetFlag<HardEvent::MTE2_MTE1>(slot);
-                const uint32_t width = Steps == 9 && step == 8U ? 8U : 16U;
                 auto sb = tla::MakeTensor(compactSB[l1MxScaleBListId][(sub >> 1U) * 4096U],
-                    tla::MakeMxScaleLayout<ElementMxScaleB, LayoutTagL1MxScaleB, true>(width, 256U), Arch::PositionL1{});
+                                          Steps == 9 && step == 8U ? tailSB : fullSB, Arch::PositionL1{});
+                auto tileA = GetTile(la, tla::MakeCoord(0, 0), tla::MakeShape(m, 256U));
                 auto scaleA = GetTile(sa, tla::MakeCoord(0, j * 8U), tla::MakeShape(m, 8U));
                 CrossCoreWaitFlag<4, PIPE_MTE1>(CompactL1::ready + slot);
                 WaitFlag<HardEvent::MTE2_MTE1>(slot);
                 for (uint32_t part = 0; part < 2U; ++part) {
                     auto l0a = tla::MakeTensor(l0ATensorList[part], layoutL0A, Arch::PositionL0A{});
                     auto l0b = tla::MakeTensor(l0BTensorList[part], layoutL0B, Arch::PositionL0B{});
-                    auto acc = tla::MakeTensor(l0CTensorList[0][part * 48U * 128U], layoutC, Arch::PositionL0C{});
+                    auto acc = tla::MakeTensor(l0CTensorList[l0CListId][part * 48U * 128U], layoutC, Arch::PositionL0C{});
                     auto b = GetTile(lb, tla::MakeCoord(0, part * 128U), tla::MakeShape(256U, 128U));
                     auto scaleB = GetTile(sb, tla::MakeCoord((sub & 1U) * 8U, part * 128U), tla::MakeShape(8U, 128U));
                     WaitFlag<HardEvent::M_MTE1>(part);
-                    auto tileA = GetTile(la, tla::MakeCoord(0, 0), tla::MakeShape(m, 256U));
                     copyL1ToL0A(l0a, tileA, scaleA);
                     copyL1ToL0B(l0b, b, scaleB);
                     SetFlag<HardEvent::MTE1_M>(part);
