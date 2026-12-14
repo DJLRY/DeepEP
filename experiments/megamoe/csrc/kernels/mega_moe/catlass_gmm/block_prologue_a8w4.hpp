@@ -207,7 +207,7 @@ public:
         const bool narrow = header & 256U;
         GlobalTensor<uint8_t> w, scales;
         w.SetGlobalBuffer(weights);
-        w.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+        w.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         scales.SetGlobalBuffer(panel + 32U + tile * Steps * 1024U);
         auto ub = [&](uint32_t offset) __aicore__ {
             return params.resource.ubBuf.template GetBufferByByte<uint8_t>(offset);
