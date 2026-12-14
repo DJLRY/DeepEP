@@ -25,7 +25,7 @@ __simd_vf__ inline void SparseRoutesVF(__ubuf__ uint32_t* ids, __ubuf__ int32_t*
         Arange(index, static_cast<int32_t>(i));
         Muls(value, value, 65536U, active);
         Add(index, index, reinterpret_cast<RegTensor<int32_t>&>(value), active);
-        GatherMask<int32_t, GatherMaskMode::STORE_REG>(packed, index, match);
+        GatherMask<int32_t, AscendC::Reg::GatherMaskMode::STORE_REG>(packed, index, match);
         StoreUnAlign(dst, packed, stream);
         Add<int32_t, MaskMergeMode::MERGING>(total, total, one, match);
     }
@@ -123,7 +123,7 @@ __aicore__ inline void NativeDispatch(uint32_t job, const MoeStageCommonConfig& 
                 RocePutBytes(mem.gatherPtr + c.rankId * stride, full, bytes, peer, roce, lane + 1U);
             const uint32_t words = hits <= 30U || hits > 126U ? 32U : 128U;
             packet.SetValue(words - 2U, hits);
-            packet.SetValue(words - 1U, seq);
+            packet.SetValue(words - 1U, static_cast<int32_t>(seq));
             GlobalTensor<int32_t> staging;
             auto* src = notices + (17U + lane) * 512U - words * 4U;
             staging.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(src));

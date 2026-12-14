@@ -185,7 +185,8 @@ public:
             LoadAlign(packed, src + i * 256U);
             for (uint16_t j = 0; j < 8U / Bits; ++j) {
                 Duplicate(shift, static_cast<uint8_t>(j * Bits), all);
-                ShiftRight(delta, packed, shift, all);
+                ShiftRight(reinterpret_cast<RegTensor<int8_t>&>(delta), reinterpret_cast<RegTensor<int8_t>&>(packed),
+                           reinterpret_cast<RegTensor<int8_t>&>(shift), all);
                 And(delta, delta, mask, all);
                 Adds(delta, delta, base, all);
                 StoreAlign(dst + (i * (8U / Bits) + j) * 256U, delta, all);

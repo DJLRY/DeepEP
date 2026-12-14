@@ -1193,7 +1193,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
                                                 arena.domain, arena.domainBits);
         params_.tilingData->hierarchicalSequence = seq;
         SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
-        WriteGmByPassDCache(ready, seq);
+        WriteGmByPassDCache(ready, static_cast<int32_t>(seq));
     }
 #else
     if (params_.tilingData->bf16Decode) {
@@ -1318,7 +1318,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
         if (countWorkspace_.shared && aivJob_.jobIndex == COUNT_JOB) {
             WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(workspace.flagSendCntCalToUpdParamsPtr), 1);
 #ifdef DEEPEP_EP32_NATIVE
-            WriteGmByPassDCache(ClosureSlot(params_, PLAN_FLAG_SLOTS), params_.tilingData->hierarchicalSequence);
+            WriteGmByPassDCache(ClosureSlot(params_, PLAN_FLAG_SLOTS), static_cast<int32_t>(params_.tilingData->hierarchicalSequence));
 #endif
         }
         if constexpr (ENABLE_A8W4) {

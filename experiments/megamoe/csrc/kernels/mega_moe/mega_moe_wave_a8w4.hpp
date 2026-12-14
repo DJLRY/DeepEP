@@ -661,7 +661,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunGmm2
                     combinePipeline_.Drain();
                     PipeBarrier<PIPE_ALL>();
                     WriteGmByPassDCache(ClosureSlot(params_, PLAN_FLAG_SLOTS + 1U + job.jobIndex),
-                                        params_.tilingData->hierarchicalSequence);
+                                        static_cast<int32_t>(params_.tilingData->hierarchicalSequence));
                 }
             }
 #endif

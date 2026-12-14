@@ -196,7 +196,10 @@ class SymmBuffer:
                 self._warmed = set()
                 self._native_reserved = (base._native_reserved if base is not None else ext._ep32_native_bytes(
                     num_max_tokens_per_rank, num_experts // size, num_topk, hidden, intermediate_hidden, num_shared_experts))
-                capacity += self._native_reserved
+                # SHMEM aligns the entire root. Views share the same padded payload boundary.
+                if base is None:
+                    alignment = 2 << 20
+                    capacity = (capacity + self._native_reserved + alignment - 1) // alignment * alignment
                 _, controls, payload = ext._ep32_layout(num_experts // size, num_max_tokens_per_rank, num_topk, hidden)
                 # All views launch serially on the runtime stream. Each gets its own control records.
                 self._arena = base._arena if base is not None else {}
