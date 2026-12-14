@@ -267,6 +267,17 @@ protected:
         base += (weightN / 256U) * 256U * (config_.k / 2U);
         weightN %= 256U;
 #endif
+#ifdef DEEPEP_EP32_NATIVE
+        // The N256 base already selects the column block. Plain NZ still uses its full K32 pitch.
+        const uint32_t pitch = tla::get<1>(block_.params.layoutPrologueB.originShape());
+        if (!C::IS_SHARED && cols == 256U && weightN % 256U == 0U && weightN + cols <= pitch &&
+            pitch % 16U == 0U && (pitch - 256U) / 2U <= 65535U && config_.k >= 128U && config_.k % 128U == 0U &&
+            (reinterpret_cast<uint64_t>(base) & 31U) == 0U) {
+            const auto plan = MakeA8W4KPlan(rows, cols, config_.m < 256U);
+            block_.op.StreamNativeW4(base + weightN * 16U, config_.k, pitch, plan.kb, bypassWeight_);
+            return;
+        }
+#endif
         auto b = Tensor<W>(base, block_.params.layoutPrologueB, bypassWeight_);
 #else
         auto b = Tensor<W>(addr_.bGlobal, block_.params.layoutPrologueB);

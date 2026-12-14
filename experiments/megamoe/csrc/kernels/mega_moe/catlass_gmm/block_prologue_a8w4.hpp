@@ -269,6 +269,30 @@ public:
     }
 #endif
 
+#ifdef DEEPEP_EP32_NATIVE
+    // Each K128 chunk is four K32 rows of 4096 packed bytes. The DMA gap is in 32-byte blocks.
+    CATLASS_DEVICE void StreamNativeW4(__gm__ uint8_t* base, uint32_t k, uint32_t pitch, uint32_t window, bool bypass)
+    {
+        AscendC::GlobalTensor<uint8_t> w;
+        w.SetGlobalBuffer(base);
+        if (bypass) w.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        const AscendC::DataCopyParams copy(pitch == 256U ? 1U : 4U, pitch == 256U ? 512U : 128U,
+                                           static_cast<uint16_t>((pitch - 256U) / 2U), 0U);
+        for (uint32_t first = 0; first < k; first += window) {
+            const uint32_t count = Min(window, k - first);
+            for (uint32_t offset = 0; offset < count; offset += 128U) {
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ubListId);
+                auto packed = ubCastInTensor[ubListId].template ReinterpretCast<uint8_t>();
+                AscendC::DataCopy(packed, w[(first + offset) * (pitch / 2U)], copy);
+                DecodeNz(l1BTensorList[l1BListId][offset * 256U], 32768U / AscendC::GetVecLen(), offset == 0U);
+                ubListId = (ubListId + 1U) % UB_STAGES;
+            }
+            AscendC::CrossCoreSetFlag<SYNC_MODE, PIPE_MTE3>(AIV_SYNC_AIC_FLAG + l1BListId);
+            l1BListId = (l1BListId + 1U) % L1B_STAGES;
+        }
+    }
+#endif
+
     template <class TensorBIn, class ActualBlockShape>
     CATLASS_DEVICE void operator()(const TensorBIn& bGlobal, const ActualBlockShape& actualBlockShape,
                                    const Params& params, bool allowDynamicB = false)
@@ -281,7 +305,7 @@ public:
         const uint32_t n16 = CeilDiv(static_cast<uint32_t>(actualBlockShape.n()), 16U) * 16U;
         const uint32_t chunkK = Min(kL1Size / 2U, 64U * (32768U / (64U * n16)));
 #else
-        const uint32_t halfK = kL1Size / 2U;
+        const uint32_t chunkK = kL1Size / 2U;
 #endif
         const uint32_t kGmLoop = CeilDiv(kSize, kL1Size);
 
@@ -293,7 +317,6 @@ public:
             uint32_t actualK = Min(kL1Size, kSize - kLoopIdx * kL1Size);
             auto layout = tla::MakeLayout<ElementOut, LayoutOut>(kL1Size, actualBlockShape.n());
             auto tensorL1B = tla::MakeTensor(l1BTensorList[l1BListId], layout, Arch::PositionL1{});
-#ifdef DEEPEP_MEGAMOE_ROCE
             for (uint32_t offset = 0; offset < actualK; offset += chunkK) {
                 const uint32_t count = Min(chunkK, actualK - offset);
                 auto gmTile = GetTile(bGlobal, tla::MakeCoord(kLoopIdx * kL1Size + offset, 0),
@@ -304,18 +327,6 @@ public:
                 ubListId = (ubListId + 1U) % UB_STAGES;
             }
             // Publish only after all chunks are stored in the same L1 B slot.
-#else
-            for (uint32_t offset = 0; offset < actualK; offset += halfK) {
-                const uint32_t count = Min(halfK, actualK - offset);
-                auto gmTile = GetTile(bGlobal, tla::MakeCoord(kLoopIdx * kL1Size + offset, 0),
-                                      tla::MakeShape(count, actualBlockShape.n()));
-                auto l1Tile =
-                    GetTile(tensorL1B, tla::MakeCoord(offset, 0), tla::MakeShape(count, actualBlockShape.n()));
-                ProcessL1Nz(l1Tile, gmTile, offset == 0U);
-                ubListId = (ubListId + 1U) % UB_STAGES;
-            }
-            // Publish only after both halves are stored in the same L1 B slot.
-#endif
             AscendC::CrossCoreSetFlag<SYNC_MODE, PIPE_MTE3>(AIV_SYNC_AIC_FLAG + l1BListId);
             l1BListId = (l1BListId + 1) % L1B_STAGES;
         }
@@ -337,6 +348,14 @@ public:
 
         CopyNzInWeightTensor(tensorCastIn, tensorIn);
 
+        const auto& shape = tensorCastIn.shape();
+        const uint16_t vectors = tla::get<0, 0>(shape) * tla::get<0, 1>(shape) * tla::get<1, 0>(shape) *
+                                 tla::get<1, 1>(shape) / AscendC::GetVecLen();
+        DecodeNz(tensorOut.data()[tensorOut.layout()(tensorOut.coord())], vectors, firstHalf);
+    }
+
+    __aicore__ inline void DecodeNz(const AscendC::LocalTensor<ElementOut>& dst, uint16_t vectors, bool firstHalf)
+    {
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ubEventList[ubListId]);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ubEventList[ubListId]);
 
@@ -345,10 +364,7 @@ public:
         }
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ubEventList[ubListId]);
 
-        const auto& shape = tensorCastIn.shape();
-        const uint16_t vectors = tla::get<0, 0>(shape) * tla::get<0, 1>(shape) * tla::get<1, 0>(shape) *
-                                 tla::get<1, 1>(shape) / AscendC::GetVecLen();
-        PackedNzFp4::Decode(reinterpret_cast<__ubuf__ uint8_t*>(tensorCastIn.data().GetPhyAddr()),
+        PackedNzFp4::Decode(reinterpret_cast<__ubuf__ uint8_t*>(ubCastInTensor[ubListId].GetPhyAddr()),
                             reinterpret_cast<__ubuf__ uint8_t*>(ubCastOutTensor[ubListId].GetPhyAddr()), vectors);
 
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ubEventList[ubListId]);
@@ -356,8 +372,7 @@ public:
 
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ubEventList[ubListId]);
 
-        auto dstOffset = tensorOut.layout()(tensorOut.coord());
-        PackedNzFp4::StoreL1(tensorOut.data()[dstOffset], ubCastOutTensor[ubListId], vectors);
+        PackedNzFp4::StoreL1(dst, ubCastOutTensor[ubListId], vectors);
 
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ubEventList[ubListId]);
     }
