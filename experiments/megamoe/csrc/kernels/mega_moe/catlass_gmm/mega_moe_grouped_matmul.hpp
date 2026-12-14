@@ -209,6 +209,14 @@ public:
     {
         if (active_) {
             block_.End(outputDrained, depth_);
+#ifdef DEEPEP_EP32_N256
+            // Do not issue new credits on 8..15 until AIV0 has collected every old one.
+            if constexpr (g_coreType == AscendC::AIC) {
+                AscendC::CrossCoreWaitFlag<4, PIPE_MTE1>(CompactL1::contextEnd);
+            } else {
+                AscendC::CrossCoreSetFlag<4, PIPE_MTE3>(CompactL1::contextEnd);
+            }
+#endif
             active_ = false;
         }
     }

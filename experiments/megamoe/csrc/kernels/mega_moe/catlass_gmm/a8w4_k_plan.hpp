@@ -11,9 +11,9 @@ struct CompactL1 {
     static constexpr uint32_t b = 0, a = stages * 65536U;
     static constexpr uint32_t sa = a + stages * 48U * 256U, sb = sa + 2U * 8192U;
     static_assert(sb + 2U * 20480U == 512U * 1024U);
-    // Flags 0..5 publish B. The six B and two independent scale credits return on 8..15.
-    static constexpr uint32_t ready = 0, free = 8, scaleFree = free + stages;
-    static_assert(scaleFree + 2 == 16);
+    // AIV0 publishes on 2..7 (ordinary uses 6..7). Keep the context handoff separate.
+    static constexpr uint16_t contextEnd = 1, ready = 2, free = 8, scaleFree = free + stages;
+    static_assert(contextEnd < ready && ready + stages == free && scaleFree + 2 == 16);
 };
 #endif
 // Shared by AIC and AIV0: B must use exactly the same K window on both cores.
