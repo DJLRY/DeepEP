@@ -365,14 +365,55 @@ __aicore__ inline void LoadRailTopkIdsBatch(const SendMaskConfig& config, SendMa
 }
 
 #ifdef DEEPEP_MEGAMOE_ROCE
+#ifdef DEEPEP_EP32_NATIVE
+// One vector lane per sender. A 16-token stripe crosses at most one packet boundary.
+__simd_vf__ inline void RailHintsVF(__ubuf__ uint32_t* packets, uint32_t words, uint32_t rows,
+                                    uint32_t topK, uint32_t experts, uint32_t first)
+{
+    using namespace AscendC::Reg;
+    auto all = CreateMask<uint32_t, MaskPattern::ALL>();
+    RegTensor<int32_t> lanes;
+    Arange(lanes, 0);
+    RegTensor<uint32_t> hints, one, draftMask;
+    Duplicate(hints, 0U, all);
+    Duplicate(one, 1U, all);
+    Duplicate(draftMask, ~60U, all);  // 0,4,...,60 are the only draft E0 IDs on a host.
+    for (uint32_t base = 0; base < rows; base += 16U) {
+        uint32_t n = rows - base < 16U ? rows - base : 16U;
+        auto active = UpdateMask<uint32_t>(n);
+        RegTensor<uint32_t> offsets, hit, bit;
+        Muls(offsets, reinterpret_cast<RegTensor<uint32_t>&>(lanes), topK, active);
+        Adds(offsets, offsets, base * topK, active);
+        Duplicate(hit, 0U, all);
+        Duplicate(bit, 1U << (base / 16U), all);
+        const uint32_t packet = base * topK / 127U;
+        for (uint32_t k = 0; k < topK; ++k) {
+            RegTensor<uint32_t> index, value;
+            Adds(index, offsets, k, active);
+            MaskReg crosses, selected;
+            Compares<uint32_t, AscendC::CMPMODE::GE>(crosses, index, (packet + 1U) * 127U, active);
+            Add<uint32_t, MaskMergeMode::MERGING>(index, index, one, crosses);
+            Gather(value, packets + packet, index, active);
+            Adds(value, value, 0U - first, active);
+            // 13 is invertible modulo 2^32. Only 13*r for r in [0,16) maps below 16.
+            if (experts == 13U) Muls(value, value, 0xc4ec4ec5U, active);
+            else And(value, value, draftMask, active);
+            Compares<uint32_t, AscendC::CMPMODE::LT>(selected, value, experts == 13U ? 16U : 1U, active);
+            Select(hit, bit, hit, selected);
+        }
+        Add(hints, hints, hit, all);
+    }
+    uint32_t count = 31U;
+    auto tail = UpdateMask<uint32_t>(count);
+    StoreAlign(packets + words - 32U, hints, tail);
+}
+#endif
 // The BF16 decode packer owns its stage UB until LocalRailPacked. The RoCE reservation is untouched.
 __aicore__ inline void PackBf16DecodeRailMetadata(const MoeStageCommonConfig& common, const Params& params)
 {
     const uint32_t items = common.tokenNum * common.topK;
-    const uint16_t full = static_cast<uint16_t>(items / RAIL_PACKET_DATA_WORDS);
-    const uint32_t tail = items % RAIL_PACKET_DATA_WORDS;
-    const uint32_t packetCount = full + (tail != 0U);
-    const uint32_t bytes = packetCount * RAIL_PACKET_BYTES;
+    const uint32_t bytes = CalcRailTopkIdsSlotDataBytes(common.tokenNum, common.topK);
+    const uint32_t packetCount = bytes / RAIL_PACKET_BYTES;
     LocalTensor<int32_t> packets(TPosition::VECCALC, 0, bytes / sizeof(int32_t));
     LocalTensor<float> weights(TPosition::VECCALC, bytes, items);
     GlobalTensor<int32_t> rail;
@@ -390,6 +431,8 @@ __aicore__ inline void PackBf16DecodeRailMetadata(const MoeStageCommonConfig& co
     GlobalTensor<int32_t> ids;
     ids.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr));
     DataCopyPadExtParams<int32_t> pad{true, 0U, 0U, 0U};
+    const uint16_t full = static_cast<uint16_t>(items / RAIL_PACKET_DATA_WORDS);
+    const uint32_t tail = items % RAIL_PACKET_DATA_WORDS;
     if (full != 0U) {
         DataCopyPad(packets, ids, {full, RAIL_PACKET_DATA_WORDS * sizeof(int32_t), 0U, 0U, 0U}, pad);
     }
@@ -399,26 +442,18 @@ __aicore__ inline void PackBf16DecodeRailMetadata(const MoeStageCommonConfig& co
     }
 #endif
     SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID0>();
-    for (uint32_t p = 0; p < packetCount; ++p) {
-        packets.SetValue(p * RAIL_PACKET_WORDS + RAIL_PACKET_DATA_WORDS, params.tilingData->hierarchicalSequence);
-    }
 #ifdef DEEPEP_EP32_NATIVE
-    if (common.tokenNum == 96U && common.topK == 6U) {
-        // 68 valid IDs in the fifth packet. Its final 128 bytes have room for all 16 lane masks.
-        for (uint32_t lane = 0; lane < 16U; ++lane) {
-            uint32_t mask = 0;
-            for (uint32_t t = lane; t < 96U; t += 16U) {
-                for (uint32_t k = 0; k < 6U; ++k) {
-                    const uint32_t pos = t * 6U + k;
-                    const uint32_t id = packets.GetValue(pos + pos / 127U);
-                    if (id / 208U == 1U - common.rankId / 16U && id % 13U == 0U)
-                        mask |= 1U << (t / 16U);
-                }
-            }
-            packets.SetValue(4U * 128U + 96U + lane, mask);
-        }
-    }
+    SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID1>();
+    PipeBarrier<PIPE_V>();
+    asc_vf_call<RailHintsVF>(reinterpret_cast<__ubuf__ uint32_t*>(packets.GetPhyAddr()), bytes / 4U,
+                             common.tokenNum, common.topK, common.moeExpertPerRank,
+                             (1U - common.rankId / 16U) * 16U * common.moeExpertPerRank);
+    SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID2>();
+    SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID2>();
 #endif
+    for (uint32_t p = 0; p < packetCount; ++p)
+        packets.SetValue(p * RAIL_PACKET_WORDS + RAIL_PACKET_DATA_WORDS,
+                         static_cast<int32_t>(params.tilingData->hierarchicalSequence));
     SyncFuncStatic<HardEvent::S_MTE3, SYNC_EVENT_ID3>();
     DataCopyPad(prefix, weights, {1U, items * 4U, 0U, 0U, 0U});
     DataCopy(rail, packets, bytes / sizeof(int32_t));

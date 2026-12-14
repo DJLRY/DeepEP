@@ -111,7 +111,7 @@ private:
 #else
     __aicore__ inline bool TryRunReadyActivation(const AivTaskCursor& cursor, int32_t& readySequence);
 #endif
-    __aicore__ inline bool TryRunReadyCombine(const AivTaskCursor& cursor);
+    __aicore__ inline bool TryRunReadyCombine(const AivTaskCursor& cursor, bool activationDone);
     __aicore__ inline void ProcessAiv1PriorityStages(int32_t& readySequence);
 #ifdef DEEPEP_MEGAMOE_ROCE
     __aicore__ inline bool IsPositionWithinWave(const ExpertTokenPosition& position, uint32_t waveMGroupCount,
@@ -436,7 +436,7 @@ __aicore__ inline bool TakeLastCombine(uint32_t expert, uint32_t start, uint32_t
 #endif
 
 template <TemplateMegaMoeA8W4WaveTypeClass>
-__aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunReadyCombine(const AivTaskCursor& cursor)
+__aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunReadyCombine(const AivTaskCursor& cursor, bool activationDone)
 {
     const auto& begin = cursor.slice.begin;
     uint32_t rows = static_cast<uint32_t>(cursor.slice.end.globalTokenIndex - begin.globalTokenIndex);
@@ -496,6 +496,12 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
     // QP8 retains the row ring across experts; MTE-only calls remain synchronous.
     if (combinePipeline_.Enabled(params_)) {
         combinePipeline_.IssueSlice(commonConfig_, params_, state, begin.tokenIndexInExpert, owned);
+#ifdef DEEPEP_EP32_NATIVE
+        if (activationDone && commonConfig_.moeExpertPerRank == 13U &&
+            (begin.expertIdx == 10U || begin.expertIdx == 11U))
+            TryProgressHierarchicalReducedCombine(commonConfig_, params_, this->hierarchicalCombine_,
+                                                  waveCombineJob_.jobIndex, HierarchicalRoceScratch(params_), 1U, 4U);
+#endif
     } else {
         RunTokenCombineSlice<true>(commonConfig_, combineJob, params_, state, begin.tokenIndexInExpert, rows, timer_,
                                    waveCombineScratch_, &owned);
@@ -584,7 +590,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
 #endif
             continue;
         }
-        if (hasCombine && TryRunReadyCombine(combine)) {
+        if (hasCombine && TryRunReadyCombine(combine, !hasActivation)) {
             hasCombine = NextAivSlice(combine, false);
             continue;
         }
@@ -593,17 +599,30 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         this->ProgressGatewayHint(readersDone);
         if (!UseAiv0CombineOwners(params_.tilingData) &&
             IsHierarchicalCombineOwner(params_.tilingData, this->aivJob_.jobIndex)) {
-            uint32_t checks = 1U;
+            const uint32_t lane = HierarchicalCombineLane(params_.tilingData, this->aivJob_.jobIndex);
+            auto& progress = this->hierarchicalCombine_;
+            auto* scratch = HierarchicalRoceScratch(params_);
 #ifdef DEEPEP_EP32_NATIVE
-            if (!hasActivation && combine.slice.begin.expertIdx >= 11U) checks = 4U;
+            if (!hasActivation || activation.wave >= 2U) {
+                auto* flag = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.flagGmmToEpiloguePtr) +
+                             gmmExecutionConfig_.blockJob.jobIndex * INT_CACHELINE;
+                if (TryProgressHierarchicalReducedCombine(commonConfig_, params_, progress, lane, scratch,
+                                                         1U, 1U, hasActivation ? flag : nullptr, readySequence))
+                    continue;
+                if (!hasActivation && shared.done &&
+                    (progress.sentRows == progress.expectedRows || progress.missed >= progress.owned)) {
+                    const uint64_t now = AscendC::GetSystemCycle();
+                    if (now - progress.lastPoll >= MEGAMOE_ROCE_PROGRESS_INTERVAL_CYCLES) {
+                        progress.missed = 0;
+                        progress.lastPoll = now;
+                        if (RoceTryProgress(HierarchicalGateway(commonConfig_.rankId), scratch, lane + 1U)) continue;
+                    }
+                }
+            }
 #else
             combinePipeline_.Drain();
+            if (TryProgressHierarchicalReducedCombine(commonConfig_, params_, progress, lane, scratch)) continue;
 #endif
-            if (TryProgressHierarchicalReducedCombine(
-                    commonConfig_, params_, this->hierarchicalCombine_,
-                    HierarchicalCombineLane(params_.tilingData, this->aivJob_.jobIndex),
-                    HierarchicalRoceScratch(params_), 1U, checks))
-                continue;
         }
 #endif
         // 没有可执行任务才退避；不能进入 Combine 的阻塞等待，否则可能挡住 GMM2 所需的 SwiGLU。

@@ -226,7 +226,8 @@ __aicore__ inline void ReduceAndPostHierarchicalToken(const MoeStageCommonConfig
 __aicore__ inline bool TryProgressHierarchicalReducedCombine(const MoeStageCommonConfig& common, const Params& params,
                                                              HierarchicalCombineProgress& progress, uint32_t lane,
                                                              __ubuf__ uint8_t* roceScratch, uint32_t maxPosts = 1U,
-                                                             uint32_t checks = 1U)
+                                                             uint32_t checks = 1U,
+                                                             __gm__ int32_t* activation = nullptr, int32_t sequence = 0)
 {
     if constexpr (g_coreType == AIC) {
         return false;
@@ -240,8 +241,13 @@ __aicore__ inline bool TryProgressHierarchicalReducedCombine(const MoeStageCommo
     }
     uint32_t cursor = progress.nextRow;
     uint32_t posts = 0U;
-    const bool skipDone = params.tilingData->bf16Decode && maxPosts == 1U;
+    const bool bounded = maxPosts <= 2U;
+    const bool skipDone = params.tilingData->bf16Decode && bounded;
     for (uint32_t checked = 0U; checked < progress.owned && posts < maxPosts; ++checked) {
+#ifdef DEEPEP_EP32_NATIVE
+        const uint32_t candidate = cursor;
+        ++progress.missed;
+#endif
         const uint32_t token = progress.tokens[cursor];
         if (++cursor == progress.owned) cursor = 0U;
         const uint32_t mask = progress.pendingTopkMasks[token];
@@ -249,14 +255,20 @@ __aicore__ inline bool TryProgressHierarchicalReducedCombine(const MoeStageCommo
         const uint32_t observed = GatewayCombinePacketReadyMask(params, token, mask);
 
         if (mask && observed == mask) {
-
+#ifdef DEEPEP_EP32_NATIVE
+            progress.missed = 0U;
+            if (activation && ReadGmByPassDCache(activation) > sequence) {
+                progress.nextRow = candidate;
+                return true;  // Yield to SwiGLU without losing this ready token.
+            }
+#endif
             ReduceAndPostHierarchicalToken(common, params, token, mask, lane, roceScratch);
 
             progress.pendingTopkMasks[token] = 0U;
             progress.sentRows += CombineMaskCount(mask);
             ++posts;
         }
-        if (maxPosts == 1U && --checks == 0U) break;
+        if (bounded && --checks == 0U) break;
     }
     progress.nextRow = cursor;
     return posts != 0U;

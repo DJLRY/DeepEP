@@ -439,9 +439,16 @@ HOST_DEVICE int64_t CalcServerNum(int64_t epWorldSize)
 }
 
 // 每个 512B 包含 127 个 topkId 和 1 个标记，空输入也发送一个带标记的包。
-HOST_DEVICE int64_t CalcRailTopkIdsSlotDataBytes(int64_t numMaxTokensPerRank, int64_t topK)
+#ifdef DEEPEP_EP32_NATIVE
+constexpr bool NATIVE_RAIL = true;
+#else
+constexpr bool NATIVE_RAIL = false;
+#endif
+HOST_DEVICE int64_t CalcRailTopkIdsSlotDataBytes(int64_t numMaxTokensPerRank, int64_t topK, bool native = NATIVE_RAIL)
 {
-    int64_t items = numMaxTokensPerRank * topK;
+    // Last 128 B hold lane masks and the packet's existing publication word.
+    if (native && numMaxTokensPerRank == 96 && topK == 6) return 5 * RAIL_PACKET_BYTES;
+    int64_t items = numMaxTokensPerRank * topK + (native ? 31 : 0);
     int64_t packets =
         Ops::Base::CeilDiv(items > 0 ? items : static_cast<int64_t>(1), static_cast<int64_t>(RAIL_PACKET_DATA_WORDS));
     return packets * RAIL_PACKET_BYTES;

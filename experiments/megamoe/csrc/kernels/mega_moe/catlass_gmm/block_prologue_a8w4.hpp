@@ -146,6 +146,9 @@ public:
             return;
         }
         l1BListId = ubListId = 0;
+#ifdef DEEPEP_EP32_N256
+        scaleBank = 0;
+#endif
         for (uint32_t i = 0; i < UB_STAGES; ++i) {
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ubEventList[i]);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ubEventList[i]);
@@ -173,15 +176,15 @@ public:
     }
 
 #ifdef DEEPEP_EP32_N256
-    // A K256 scale slab has eight 256-byte vectors, already in the cube's nN order.
+    uint32_t scaleBank = 0;
     template <uint32_t Bits>
-    CATLASS_DEVICE_SIMD_VF void ExpandScale(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst, uint8_t base)
+    CATLASS_DEVICE_SIMD_VF void ExpandScale(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst, uint8_t base, uint16_t steps)
     {
         using namespace AscendC::Reg;
         auto all = CreateMask<uint8_t, MaskPattern::ALL>();
         RegTensor<uint8_t> packed, delta, mask, shift;
         Duplicate(mask, static_cast<uint8_t>((1U << Bits) - 1U), all);
-        for (uint16_t i = 0; i < Bits; ++i) {
+        for (uint16_t i = 0; i < steps * Bits; ++i) {
             LoadAlign(packed, src + i * 256U);
             for (uint16_t j = 0; j < 8U / Bits; ++j) {
                 Duplicate(shift, static_cast<uint8_t>(j * Bits), all);
@@ -194,53 +197,70 @@ public:
         }
     }
 
-    CATLASS_DEVICE void Compact(__gm__ uint8_t* weights, __gm__ uint8_t* panel, uint32_t tile,
-                                uint32_t k, const Params& params)
+    template <uint32_t Steps>
+    CATLASS_DEVICE void Compact(__gm__ uint8_t* weights, __gm__ uint8_t* panel, uint32_t tile, const Params& params)
     {
         using namespace AscendC;
         using Plan = MegaMoeImpl::GmmKernel::CompactL1;
+        constexpr uint32_t window = Steps == 20 ? 10U : 9U;
         const uint32_t header = ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(panel));
-        const uint8_t base = header & 255U;
-        const uint32_t bits = (header >> 8U) & 255U;
-        const uint32_t chunks = k / 256U, scaleBytes = bits * 256U;
+        const bool narrow = header & 256U;
         GlobalTensor<uint8_t> w, scales;
         w.SetGlobalBuffer(weights);
-        scales.SetGlobalBuffer(panel + 32U + tile * ((chunks + 1U) & ~1U) * scaleBytes);
-        // Three packed input banks, two expanded banks. Scales use the same release events.
+        scales.SetGlobalBuffer(panel + 32U + tile * Steps * 1024U);
         auto ub = [&](uint32_t offset) __aicore__ {
             return params.resource.ubBuf.template GetBufferByByte<uint8_t>(offset);
         };
         auto prefetch = [&](uint32_t i) __aicore__ {
-            const uint32_t bank = i % 3U;
-            WaitFlag<HardEvent::V_MTE2>(bank);
-            DataCopy(ub(bank * 32768U), w[i * 32768U], 32768U);
-            DataCopy(ub(224U * 1024U + bank * 1024U), scales[i * scaleBytes], scaleBytes);
-            SetFlag<HardEvent::MTE2_V>(bank);
+            WaitFlag<HardEvent::V_MTE2>(i % 3U);
+            DataCopy(ub(i % 3U * 32768U), w[i * 32768U], 32768U);
+            SetFlag<HardEvent::MTE2_V>(i % 3U);
         };
         prefetch(0);
-        for (uint32_t i = 0; i < chunks; ++i) {
-            if (i + 1 < chunks) prefetch(i + 1);
-            const uint32_t in = i % 3U, out = i % 2U;
+        for (uint32_t i = 0; i < Steps; ++i) {
+            const uint32_t in = i % 3U, out = i & 1U, spare = (i + 2U) % 3U;
+            const bool refresh = i % window == 0;
+            // Only current and next FP4 are live. Borrow the third slot until the VF consumes the codes.
+            auto codes = ub(spare * 32768U);
+            auto decoded = ub(224U * 1024U);
+            if (refresh) {
+                WaitFlag<HardEvent::V_MTE2>(spare);
+                auto src = scales[i * 1024U];
+                if (narrow) {
+                    DataCopy(codes, src, DataCopyParams{window / 2U, 32U, 32U, 0U});
+                    if constexpr (Steps == 9) DataCopy(codes[4096U], src[8192U], 512U);
+                } else DataCopy(codes, src, window * 1024U);
+                SetFlag<HardEvent::MTE2_V>(spare);
+            }
+            if (i + 1U < Steps) prefetch(i + 1U);
             auto packed = ub(in * 32768U);
             auto expanded = ub(96U * 1024U + out * 65536U);
-            auto codes = ub(224U * 1024U + in * 1024U);
-            auto decoded = ub(228U * 1024U + out * 2048U);
             WaitFlag<HardEvent::MTE2_V>(in);
             WaitFlag<HardEvent::MTE3_V>(out);
             PackedNzFp4::RegComputeNz<true, 1>(reinterpret_cast<__ubuf__ uint8_t*>(packed.GetPhyAddr()),
                                                reinterpret_cast<__ubuf__ uint8_t*>(expanded.GetPhyAddr()), 128);
-            auto* src = reinterpret_cast<__ubuf__ uint8_t*>(codes.GetPhyAddr());
-            auto* dst = reinterpret_cast<__ubuf__ uint8_t*>(decoded.GetPhyAddr());
-            if (bits == 2U) ExpandScale<2>(src, dst, base);
-            else ExpandScale<4>(src, dst, base);
             SetFlag<HardEvent::V_MTE2>(in);
+            if (refresh) {
+                WaitFlag<HardEvent::MTE2_V>(spare);
+                WaitFlag<HardEvent::MTE3_V>(2);
+                auto* src = reinterpret_cast<__ubuf__ uint8_t*>(codes.GetPhyAddr());
+                auto* dst = reinterpret_cast<__ubuf__ uint8_t*>(decoded.GetPhyAddr());
+                if (narrow) ExpandScale<2>(src, dst, header & 255U, window);
+                else ExpandScale<4>(src, dst, header & 255U, window);
+                SetFlag<HardEvent::V_MTE2>(spare);
+                SetFlag<HardEvent::V_MTE3>(2);
+                CrossCoreWaitFlag<SYNC_MODE, PIPE_MTE3>(Plan::scaleFree + scaleBank);
+                WaitFlag<HardEvent::V_MTE3>(2);
+                DataCopy(params.resource.l1Buf.template GetBufferByByte<uint8_t>(Plan::sb + scaleBank * 20480U),
+                         decoded, window * 2048U);
+                SetFlag<HardEvent::MTE3_V>(2);
+                scaleBank ^= 1U;
+            }
             SetFlag<HardEvent::V_MTE3>(out);
             CrossCoreWaitFlag<SYNC_MODE, PIPE_MTE3>(Plan::free + l1BListId);
             WaitFlag<HardEvent::V_MTE3>(out);
             DataCopy(params.resource.l1Buf.template GetBufferByByte<uint8_t>(l1BListId * 65536U), expanded,
                      DataCopyParams{1U, 2048U, 0U, 0U});
-            DataCopy(params.resource.l1Buf.template GetBufferByByte<uint8_t>(Plan::sb + l1BListId * 2048U),
-                     decoded, 2048U);
             SetFlag<HardEvent::MTE3_V>(out);
             CrossCoreSetFlag<SYNC_MODE, PIPE_MTE3>(Plan::ready + l1BListId);
             l1BListId = (l1BListId + 1U) % Plan::stages;

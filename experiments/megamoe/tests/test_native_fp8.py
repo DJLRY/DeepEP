@@ -24,13 +24,18 @@ def test_stair():
 
 
 def unpack(panel, n, width):
-    base, bits = map(int, panel[:2])
-    blocks = (width + 15) // 16
-    size = n * blocks * 2 * bits
-    raw = panel[32:32 + size].numpy().reshape(-1, bits, 256)
-    values = np.stack([(raw >> i) & ((1 << bits) - 1) for i in range(0, 8, bits)], axis=2)
-    data = values.reshape(n // 256, blocks, 2, 16, 4, 16, 2)
-    return data.transpose(0, 3, 5, 1, 2, 4, 6).reshape(n, -1)[:, :width] + base
+    base, narrow, valid = map(int, panel[:3])
+    assert valid
+    bits = 2 if narrow else 4
+    raw = panel[32:32 + n * width // 2].numpy().reshape(n // 256, -1)
+    blocks = []
+    for start in range(0, width, 16):
+        count = min(16, width - start)
+        codes = raw[:, start * 128:start * 128 + count * 32 * bits].reshape(-1, 256)
+        values = np.stack([(codes >> i) & ((1 << bits) - 1) for i in range(0, 8, bits)], axis=1)
+        data = values.reshape(n // 256, 16, count // 2, 16, 2)
+        blocks.append(data.transpose(0, 1, 3, 2, 4).reshape(n, count))
+    return np.concatenate(blocks, axis=1) + base
 
 
 def test_physical_updates(monkeypatch):
@@ -56,7 +61,7 @@ def test_physical_updates(monkeypatch):
     owner.count, owner._dual = 2, False
     owner._tables = {True: torch.zeros((7, 2), dtype=torch.int64)}
     owner._panels = torch.empty((2, w._PANEL_BYTES), dtype=torch.uint8)
-    owner._dirty_tables, owner._pending = False, set()
+    owner._dirty_tables, owner._pending, owner._copies_complete = False, set(), True
     owner._exported, owner._stacked, owner._staged_aliases = {}, {}, {}
     owner._retired, owner._retirement_batches = [], []
     owner._remember_storage()
@@ -64,7 +69,13 @@ def test_physical_updates(monkeypatch):
     addresses = owner._addresses()
     assert len(set(addresses)) == 8
     panel = owner._panels[0]
-    assert (int(panel[1]), int(panel[368673])) == (2, 4)
+    assert owner.native_n256 and owner._table is owner._tables[True]
+    assert panel.numel() == 553024 and (int(panel[1]), int(panel[368673])) == (1, 0)
+    for layout in (None, "n256", "fused"):
+        assert owner.expert_views(1, layout=layout)["l1"][0].data_ptr() == owner.expert_views(layout=layout)[0][0][1].data_ptr()
+        owner.refresh_gmm1([1], source_layout=layout)
+    with pytest.raises(ValueError):
+        owner.refresh_gmm1(source_layout="planar")
     for i, (original, sf) in enumerate((x, y)):
         slot, scale = owner._records[0][i]
         _, n, width = original.shape
@@ -73,9 +84,18 @@ def test_physical_updates(monkeypatch):
         assert torch.equal(nd, original[0][order])
         assert torch.equal(scale.view(torch.uint8).reshape(n, -1), sf.view(torch.uint8)[0][order])
         np.testing.assert_array_equal(unpack(panel[368672 * i:], n, width // 16), sf.view(torch.uint8)[0][order])
+    # Reverse the widths, including the half-size K256 tail of the down projection.
+    for i, (_, scale) in enumerate(owner._records[1][:2]):
+        scale.view(torch.uint8).random_(105, 109 if i else 121, generator=gen)
+    owner.commit_prepared_update()
+    for i, (_, scale) in enumerate(owner._records[1][:2]):
+        raw = scale.view(torch.uint8).reshape(scale.shape[1], -1)
+        np.testing.assert_array_equal(unpack(owner._panels[1, 368672 * i:], *raw.shape), raw)
     owner.expert_views(1)["l2"][1].view(torch.uint8)[0].fill_(255)
     owner.commit_prepared_update()
     assert owner._tables[True][6, 0] == 0
+    owner.update_experts(indices=[0], l1=[x], l2=[y])
+    assert owner._table[6, 0] == 0
     owner.update_experts(indices=[1], l1=[x], l2=[y])
     assert owner._tables[True][6, 0] == owner._panels.data_ptr()
     with pytest.raises(ValueError):
@@ -97,6 +117,8 @@ def test_physical_updates(monkeypatch):
 
 
 def test_renewal(monkeypatch):
+    from deep_ep_experimental.megamoe.epoch import renew_ep32_epoch
+    assert renew_ep32_epoch is api.renew_ep32_epoch
     events = []
     root, view = [api.SymmBuffer.__new__(api.SymmBuffer) for _ in range(2)]
     root._lock, root._arena, root._base, root.group = RLock(), {0: (), 1: ()}, None, object()

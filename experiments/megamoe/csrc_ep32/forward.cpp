@@ -36,7 +36,7 @@ uint32_t DispatchCopyBytes(const MegaMoeTilingData& t)
 }
 
 MegaMoeSendMaskBufferConfig SendMaskConfig(const MegaMoeTilingData& t, uint32_t fixed, uint32_t owned_experts,
-                                           uint32_t ub)
+                                           uint32_t ub, bool native)
 {
     if (!MegaMoeImpl::UseRouteAllGather(&t)) {
         return megamoe::SendMaskConfig(t.numMaxTokensPerRank, t.topK, fixed, owned_experts, ub,
@@ -44,7 +44,7 @@ MegaMoeSendMaskBufferConfig SendMaskConfig(const MegaMoeTilingData& t, uint32_t 
     }
     MegaMoeSendMaskBufferConfig c{};
     const uint32_t words =
-        CeilDiv(t.bs * t.topK, MegaMoeImpl::RAIL_PACKET_DATA_WORDS) * MegaMoeImpl::RAIL_PACKET_WORDS;
+        MegaMoeImpl::CalcRailTopkIdsSlotDataBytes(t.bs, t.topK, native) / sizeof(int32_t);
     c.routeItemsPerBatch = static_cast<int32_t>(AlignUp(words, 256U));
     c.routeBatchCount = 1;
     c.bufferCount = MIN_SEND_MASK_BUFFER_COUNT;
@@ -57,7 +57,7 @@ MegaMoeSendMaskBufferConfig SendMaskConfig(const MegaMoeTilingData& t, uint32_t 
     return c;
 }
 
-void SetSendMaskConfigs(MegaMoeTilingData& t, uint32_t ub)
+void SetSendMaskConfigs(MegaMoeTilingData& t, uint32_t ub, bool native = false)
 {
     const auto flags = MegaMoeImpl::WorkspaceInfo(nullptr, &t).flagResetElementCount;
     const uint32_t reset_per_core = static_cast<uint32_t>(CeilDiv<int64_t>(flags, t.blockAivNum));
@@ -75,8 +75,8 @@ void SetSendMaskConfigs(MegaMoeTilingData& t, uint32_t ub)
     const uint32_t base = experts / route_cores;
     t.sendMaskCoreCountWithExtraExpert = experts % route_cores;
     const bool rail = MegaMoeImpl::UseDecodeRailRouting(&t);
-    t.sendMaskConfigForCoreWithExtraExpert = SendMaskConfig(t, fixed, rail ? max_experts : base + 1U, ub);
-    t.sendMaskConfigForCoreWithoutExtraExpert = SendMaskConfig(t, fixed, rail ? max_experts : base, ub);
+    t.sendMaskConfigForCoreWithExtraExpert = SendMaskConfig(t, fixed, rail ? max_experts : base + 1U, ub, native);
+    t.sendMaskConfigForCoreWithoutExtraExpert = SendMaskConfig(t, fixed, rail ? max_experts : base, ub, native);
 }
 
 MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t topk, int64_t local_experts,
@@ -116,7 +116,7 @@ MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t 
     t.sharedExpertNum = static_cast<uint32_t>(shared_experts);
     t.sharedFp8 = t.bf16Decode = native;  // Reuse the routed decode pipeline and its UB credits.
     const bool bf16Shape = native || MegaMoeImpl::SupportsBf16Decode(&t);
-    const uint32_t recordBytes = MegaMoeImpl::CalcRailTopkIdsSlotDataBytes(t.bs, t.topK);
+    const uint32_t recordBytes = MegaMoeImpl::CalcRailTopkIdsSlotDataBytes(t.bs, t.topK, native);
     const uint32_t stripe = native ? std::max(5632U, recordBytes)
                                    : (MegaMoeImpl::UseRouteAllGather(&t) || bf16Shape) ? 4U * recordBytes : 0U;
     // The row probe reserves at least eight 32-byte trailers plus its 32-byte result. Between slices
@@ -149,8 +149,8 @@ MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t 
     const uint32_t minRouteItems = hierarchical ? MegaMoeImpl::HIERARCHICAL_RANKS_PER_HOST * AlignUp(t.bs, 8U) : 0U;
     const uint32_t dispatchUb = bf16Shape ? std::min(stage_ub, MegaMoeImpl::ROUTED_UB_BASE) : stage_ub;
     t.dispatchBufferConfig = megamoe::DispatchConfig(t.numMaxTokensPerRank, t.epWorldSize, t.moeExpertPerRank,
-                                                    DispatchCopyBytes(t), dispatchUb, minRouteItems);
-    SetSendMaskConfigs(t, stage_ub);
+                                                    native ? 5632U : DispatchCopyBytes(t), dispatchUb, minRouteItems);
+    SetSendMaskConfigs(t, stage_ub, native);
     SetUnpermuteConfigs(t, native ? t.blockAivNum : MegaMoeImpl::UnpermuteJobCount(&t), stage_ub);
     if (native) t.unpermuteFullTokenChunkCoreCount = t.blockAivNum;
     if (!native && (MegaMoeImpl::UseSharedRouteTable(&t) || bf16Shape)) {

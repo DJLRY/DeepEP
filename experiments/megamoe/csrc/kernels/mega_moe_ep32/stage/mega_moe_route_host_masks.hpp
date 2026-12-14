@@ -24,6 +24,12 @@ __simd_vf__ inline void NarrowRouteIdsVF(__ubuf__ uint32_t* dst, __ubuf__ uint32
             RegTensor<uint32_t> offsets, ids;
             Adds(offsets, reinterpret_cast<RegTensor<uint32_t>&>(index), 2U * (base + i), active);
             Gather(ids, raw, offsets, active);
+            RegTensor<uint32_t> high, invalid;
+            Gather(high, raw + 1, offsets, active);
+            MaskReg valid;
+            Compares<uint32_t, AscendC::CMPMODE::EQ>(valid, high, 0U, active);
+            Duplicate(invalid, 0xffffffffU, full);
+            Select(ids, ids, invalid, valid);
             StoreAlign(dst + out + i, ids, active);
         }
     }

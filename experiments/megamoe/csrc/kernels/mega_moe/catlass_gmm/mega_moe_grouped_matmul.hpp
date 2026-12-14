@@ -62,7 +62,7 @@ class A8W4MatmulPipeline {
         __aicore__ inline void Begin(uint32_t depth)
         {
             this->Activate();
-            for (uint16_t i = 0; i < depth; ++i) {
+            for (uint16_t i = 0; i < (depth == 6U ? 8U : depth); ++i) {
                 AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(8 + i);
             }
         }
@@ -90,7 +90,7 @@ class A8W4MatmulPipeline {
         __aicore__ inline void End(bool /*outputDrained*/, uint32_t depth)
         {
             // Consume the final free-buffer tokens before another slice reuses the flags/L1.
-            for (uint16_t i = 0; i < depth; ++i) {
+            for (uint16_t i = 0; i < (depth == 6U ? 8U : depth); ++i) {
                 AscendC::CrossCoreWaitFlag<4, PIPE_MTE3>(8 + i);
             }
             op.Deactivate();
@@ -163,7 +163,7 @@ public:
         // AIC and its AIV0 switch only at the same problem boundary, after all old credits return.
         const bool compact = addr.panel && config.m >= 33U && config.m <= 48U &&
                              ((config.n == 4608U && config.k == 5120U) ||
-                              (config.n == 5120U && config.k == 2304U));
+                              (config.n == 5120U && config.k == 2304U && addr.activationToGmm2Flag));
         uint32_t depth = compact ? CompactL1::stages : 2U;
         if (depth != depth_) End();
         depth_ = depth;
@@ -237,8 +237,9 @@ protected:
         auto base = addr_.bGlobal;
 #ifdef DEEPEP_EP32_N256
         if (panel_) {
-            block_.op.Compact(base + weightN * (config_.k / 2U), panel_, weightN / 256U,
-                              config_.k, block_.params);
+            auto* w = base + weightN * (config_.k / 2U);
+            if (config_.k == 5120U) block_.op.template Compact<20>(w, panel_, weightN / 256U, block_.params);
+            else block_.op.template Compact<9>(w, panel_, weightN / 256U, block_.params);
             return;
         }
         base += (weightN / 256U) * 256U * (config_.k / 2U);

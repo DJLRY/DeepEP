@@ -203,7 +203,7 @@ public:
     AscendC::LocalTensor<ElementA> compactA[6];
     AscendC::LocalTensor<ElementB> compactB[6];
     AscendC::LocalTensor<ElementMxScaleA> compactSA[2];
-    AscendC::LocalTensor<ElementMxScaleB> compactSB[6];
+    AscendC::LocalTensor<ElementMxScaleB> compactSB[2];
 #endif
     /// Construct
     CATLASS_DEVICE
@@ -214,10 +214,11 @@ public:
         for (uint32_t i = 0; i < 6; ++i) {
             compactB[i] = resource.l1Buf.template GetBufferByByte<ElementB>(i * 65536U);
             compactA[i] = resource.l1Buf.template GetBufferByByte<ElementA>(CompactL1::a + i * 12288U);
-            compactSB[i] = resource.l1Buf.template GetBufferByByte<ElementMxScaleB>(CompactL1::sb + i * 2048U);
         }
-        for (uint32_t i = 0; i < 2; ++i)
+        for (uint32_t i = 0; i < 2; ++i) {
             compactSA[i] = resource.l1Buf.template GetBufferByByte<ElementMxScaleA>(CompactL1::sa + i * 8192U);
+            compactSB[i] = resource.l1Buf.template GetBufferByByte<ElementMxScaleB>(CompactL1::sb + i * 20480U);
+        }
 #endif
         uint32_t l1Offset = l1BufAddrStart;
         for (uint32_t i = 0; i < L1B_STAGES; i++) {
@@ -315,6 +316,11 @@ public:
         for (uint32_t i = 0; i < L1B_STAGES; ++i) {
             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[i]);
         }
+#ifdef DEEPEP_EP32_N256
+        if (compact) {
+            for (uint32_t i = 4; i < 8; ++i) AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(i);
+        }
+#endif
         for (uint32_t i = 0; i < L0A_STAGES; ++i) {
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[i]);
         }
@@ -345,6 +351,11 @@ public:
         for (uint32_t i = 0; i < L1B_STAGES; i++) {
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[i]);
         }
+#ifdef DEEPEP_EP32_N256
+        if (compact) {
+            for (uint32_t i = 4; i < 8; ++i) AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(i);
+        }
+#endif
         for (uint32_t i = 0; i < L0A_STAGES; i++) {
             AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[i]);
         }
@@ -365,6 +376,83 @@ public:
     {
         Deactivate();
     }
+
+#ifdef DEEPEP_EP32_N256
+    // L1 A uses events 0..5, A scales 6..7. B and B scales have separate mode-4 credits.
+    template <uint32_t Steps, class TensorA, class ScaleA>
+    CATLASS_DEVICE void CompactMmad(TensorA& a, const ScaleA& scales, uint32_t m)
+    {
+        using namespace AscendC;
+        typename TileCopy::template CopyGmToL1A<TensorA> loadA;
+        typename TileCopy::template CopyGmToL1MxScaleA<ScaleA> loadScale;
+        constexpr uint32_t window = Steps == 20 ? 10U : 9U;
+        const auto layoutA = tla::MakeLayout<ElementA, LayoutTagL1A>(m, 256U);
+        const auto layoutB = tla::MakeLayout<ElementB, LayoutTagL1B>(256U, 256U);
+        const auto layoutC = tla::MakeLayoutL0C(m, 128U);
+        const auto layoutL0A = tla::MakeLayout<ElementL0A, LayoutTagL0A>(m, 256U);
+        const auto layoutL0B = tla::MakeLayout<ElementB, LayoutTagL0B>(256U, 128U);
+        uint32_t first = 0;
+        while (first < Steps) {
+            // Acquire the published prefix before reading either activations or scales.
+            const bool split = Steps == 9 && early512 && first < 4U;
+            const uint32_t length = split ? 2U : (Steps - first < 4U ? Steps - first : 4U);
+            if constexpr (Steps == 9) {
+                if (first <= 4U) {
+                    const uint32_t flag = first == 4U ? 0U : split && first == 0U ? 2U : 1U;
+                    MegaMoeImpl::WaitUntilGmFlagEquals(prefix + flag, flag == 0U ? 18 : flag == 1U ? 8 : 4);
+                    SetFlag<HardEvent::S_MTE2>(0);
+                    WaitFlag<HardEvent::S_MTE2>(0);
+                }
+            }
+            auto sa = tla::MakeTensor(compactSA[l1MxScaleAListId],
+                tla::MakeMxScaleLayout<ElementMxScaleA, LayoutTagL1MxScaleA, false>(m, length * 8U), Arch::PositionL1{});
+            auto slice = GetTile(scales, tla::MakeCoord(0, first * 8U), tla::MakeShape(m, length * 8U));
+            WaitFlag<HardEvent::MTE1_MTE2>(6U + l1MxScaleAListId);
+            loadScale(sa, slice);
+            for (uint32_t j = 0; j < length; ++j) {
+                const uint32_t step = first + j, slot = l1BListId;
+                const uint32_t sub = step >= window ? step - window : step;
+                auto la = tla::MakeTensor(compactA[slot], layoutA, Arch::PositionL1{});
+                auto lb = tla::MakeTensor(compactB[slot], layoutB, Arch::PositionL1{});
+                auto data = GetTile(a, tla::MakeCoord(0, step * 256U), tla::MakeShape(m, 256U));
+                WaitFlag<HardEvent::MTE1_MTE2>(slot);
+                loadA(la, data);
+                SetFlag<HardEvent::MTE2_MTE1>(slot);
+                const uint32_t width = Steps == 9 && step == 8U ? 8U : 16U;
+                auto sb = tla::MakeTensor(compactSB[l1MxScaleBListId][(sub >> 1U) * 4096U],
+                    tla::MakeMxScaleLayout<ElementMxScaleB, LayoutTagL1MxScaleB, true>(width, 256U), Arch::PositionL1{});
+                auto scaleA = GetTile(sa, tla::MakeCoord(0, j * 8U), tla::MakeShape(m, 8U));
+                CrossCoreWaitFlag<4, PIPE_MTE1>(CompactL1::ready + slot);
+                WaitFlag<HardEvent::MTE2_MTE1>(slot);
+                for (uint32_t part = 0; part < 2U; ++part) {
+                    auto l0a = tla::MakeTensor(l0ATensorList[part], layoutL0A, Arch::PositionL0A{});
+                    auto l0b = tla::MakeTensor(l0BTensorList[part], layoutL0B, Arch::PositionL0B{});
+                    auto acc = tla::MakeTensor(l0CTensorList[0][part * 48U * 128U], layoutC, Arch::PositionL0C{});
+                    auto b = GetTile(lb, tla::MakeCoord(0, part * 128U), tla::MakeShape(256U, 128U));
+                    auto scaleB = GetTile(sb, tla::MakeCoord((sub & 1U) * 8U, part * 128U), tla::MakeShape(8U, 128U));
+                    WaitFlag<HardEvent::M_MTE1>(part);
+                    auto tileA = GetTile(la, tla::MakeCoord(0, 0), tla::MakeShape(m, 256U));
+                    copyL1ToL0A(l0a, tileA, scaleA);
+                    copyL1ToL0B(l0b, b, scaleB);
+                    SetFlag<HardEvent::MTE1_M>(part);
+                    WaitFlag<HardEvent::MTE1_M>(part);
+                    tileMmad(acc, l0a, l0b, m, 128U, 256U, step == 0U, step + 1U == Steps && part ? 3 : 2);
+                    SetFlag<HardEvent::M_MTE1>(part);
+                }
+                SetFlag<HardEvent::MTE1_MTE2>(slot);
+                CrossCoreSetFlag<4, PIPE_MTE1>(CompactL1::free + slot);
+                l1BListId = slot == 5U ? 0U : slot + 1U;
+                if (sub + 1U == window) {
+                    CrossCoreSetFlag<4, PIPE_MTE1>(CompactL1::scaleFree + l1MxScaleBListId);
+                    l1MxScaleBListId ^= 1U;
+                }
+            }
+            SetFlag<HardEvent::MTE1_MTE2>(6U + l1MxScaleAListId);
+            l1MxScaleAListId ^= 1U;
+            first += length;
+        }
+    }
+#endif
 
     /// Perform a block-scoped matrix multiply-accumulate
     template <class TensorA, class TensorC, class TensorMxScaleA = EmptyClass, class TensorMxScaleB = EmptyClass,
@@ -424,14 +512,13 @@ public:
             l1ScaleTileK = 512U;
         }
 #endif
+        const uint32_t kL1Loop = CeilDiv(kBlockActual, kb);
 #ifdef DEEPEP_EP32_N256
         if (compact) {
-            ka = kb = l1ScaleTileK = 256U;
-            stages = CompactL1::stages;
-            ready = CompactL1::ready;
-        }
+            if (kBlockActual == 5120U) CompactMmad<20>(tensorA, tensorMxScaleA, mL1Actual);
+            else CompactMmad<9>(tensorA, tensorMxScaleA, mL1Actual);
+        } else
 #endif
-        const uint32_t kL1Loop = CeilDiv(kBlockActual, kb);
         for (uint32_t kL1Idx = 0; kL1Idx < kL1Loop; ++kL1Idx) {
             const uint32_t kOffset = kL1Idx * kb;
 #ifdef DEEPEP_EP32_NATIVE
@@ -442,17 +529,10 @@ public:
                 AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
             }
 #endif
-#ifdef DEEPEP_EP32_N256
-            auto aBuffer = compact ? compactA[l1BListId] : l1ATensorList[l1AListId];
-            auto bBuffer = compact ? compactB[l1BListId] : l1BTensorList[l1BListId];
-            auto saBuffer = compact ? compactSA[l1MxScaleAListId] : l1MxScaleATensorList[l1MxScaleAListId];
-            auto sbBuffer = compact ? compactSB[l1BListId] : l1MxScaleBTensorList[l1MxScaleBListId];
-#else
             auto aBuffer = l1ATensorList[l1AListId];
             auto bBuffer = l1BTensorList[l1BListId];
             auto saBuffer = l1MxScaleATensorList[l1MxScaleAListId];
             auto sbBuffer = l1MxScaleBTensorList[l1MxScaleBListId];
-#endif
             const uint32_t kL1Actual = Min(kb, kBlockActual - kOffset);
             const uint32_t aStart = kOffset / ka * ka;
             const uint32_t aActual = Min(ka, kBlockActual - aStart);
@@ -476,13 +556,8 @@ public:
                 auto tileScaleB = GetTile(tensorMxScaleB, tla::MakeCoord(scaleStart / MX_SCALE_GROUP_NUM, 0),
                                           tla::MakeShape(scaleCount, nBlockActual));
                 copyGmToL1MxScaleA(tensorL1MxScaleA, tileScaleA);
-#ifdef DEEPEP_EP32_N256
-                if (!compact)
-#endif
-                    copyGmToL1MxScaleB(tensorL1MxScaleB, tileScaleB);
+                copyGmToL1MxScaleB(tensorL1MxScaleB, tileScaleB);
             }
-
-            // Compact runtime shape uses the enlarged A slot without padding M to 256.
             auto tensorL1A =
                 tla::MakeTensor(aBuffer,
                                 tla::MakeLayout<ElementA, LayoutTagL1A>(mL1Actual, RoundUp<MX_BASEK_FACTOR>(aActual)),

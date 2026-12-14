@@ -37,59 +37,121 @@ __simd_vf__ inline void SparseRoutesVF(__ubuf__ uint32_t* ids, __ubuf__ int32_t*
     StoreUnAlignPost(count, tail, 0);
 }
 
-// The local sender and paired gateway write disjoint source/token slots. Only the final
-// dispatch owner may reorder a row or release its GMM1 credit.
-__aicore__ inline void PushE0(const MoeStageCommonConfig& c, const Params& p, GM_ADDR* peers,
-                              LocalTensor<int32_t> ids, uint32_t lane, bool remote)
+// Source and token identify a single packet row even if multiple routes need it.
+__aicore__ inline void PushRow(const Params& p, GM_ADDR* peers, LocalTensor<uint8_t> row, uint32_t rank,
+                              uint32_t source, uint32_t t, uint32_t targets)
+{
+    const auto& mem = p.peermemInfo;
+    const uint64_t offset = mem.dispatchPacketPtr - mem.rankSyncInWorldPtr + E0Offset(p.tilingData, source) + t * NATIVE_ROW;
+    GlobalTensor<uint8_t> src, dst;
+    src.SetGlobalBuffer((rank == source ? mem.dispatchPacketPtr : mem.relayPayloadPtr) + t * NATIVE_ROW);
+    DataCopy(row, src, NATIVE_ROW);
+    if (source != rank && t + 16U >= p.tilingData->bs) {
+        // The last SQ fence can still be in flight. Restore the eleventh MTE packet tail.
+        SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID3>();
+        row.ReinterpretCast<uint32_t>().SetValue(NATIVE_ROW / 4U - 1U, p.tilingData->hierarchicalSequence);
+        SyncFuncStatic<HardEvent::S_MTE3, SYNC_EVENT_ID3>();
+    }
+    SyncFuncStatic<HardEvent::MTE2_MTE3, SYNC_EVENT_ID3>();
+    for (uint32_t r = 0; targets; ++r, targets >>= 1U) {
+        if (!(targets & 1U)) continue;
+        dst.SetGlobalBuffer(peers[rank / 16U * 16U + r] + offset);
+        DataCopy(dst, row, NATIVE_ROW);
+    }
+}
+
+__aicore__ inline void ForwardPriority(const MoeStageCommonConfig& c, const Params& p, GM_ADDR* peers, uint32_t lane)
 {
     if (lane >= c.tokenNum) return;
     const auto& mem = p.peermemInfo;
-    const uint32_t source = remote ? HierarchicalGateway(c.rankId) : c.rankId;
-    const uint32_t seq = p.tilingData->hierarchicalSequence;
-    auto* data = remote ? mem.relayPayloadPtr : mem.dispatchPacketPtr;
-    const uint64_t offset = mem.dispatchPacketPtr - mem.rankSyncInWorldPtr + E0Offset(p.tilingData, source);
-    uint32_t selected = 0xffffU;
-    if (remote) {
-        auto* rail = mem.railTopkIdsRecvPtr + (source / 16U) * CalcRailTopkIdsSlotBytes(p.tilingData);
-        const uint32_t bytes = CalcRailTopkIdsSlotDataBytes(c.tokenNum, c.topK);
-        RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(rail + bytes) - 1, seq, source);
-        GlobalTensor<int32_t> record;
-        if (c.tokenNum == 96U && c.topK == 6U) {
-            record.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rail + bytes - 128U));
-            DataCopy(ids, record, 32U);
-            SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID2>();
-            selected = ids.GetValue(lane);
-            if (!selected) return;
+    const uint32_t source = HierarchicalGateway(c.rankId), seq = p.tilingData->hierarchicalSequence;
+    auto* end = mem.railTopkIdsRecvPtr + source / 16U * CalcRailTopkIdsSlotBytes(p.tilingData) +
+                CalcRailTopkIdsSlotDataBytes(c.tokenNum, c.topK);
+    RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(end) - 1, seq, source);
+    // Quantization has retired. The low 20 KiB hold 16 probes and three independent DMA slots.
+    LocalTensor<uint32_t> tails(TPosition::VECCALC, 0, 128U);
+    GlobalTensor<uint32_t> src;
+    src.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(end - 128U));
+    DataCopy(tails, src, 32U);
+    SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID2>();
+    const uint32_t count = (c.tokenNum - lane + 15U) / 16U;
+    uint32_t pending = tails.GetValue(lane) & ((1U << count) - 1U), issued = 0;
+    RoceWaitState wait;
+    while (pending) {
+        SyncFuncStatic<HardEvent::S_MTE2, SYNC_EVENT_ID2>();
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!(pending & (1U << i))) continue;
+            const uint32_t t = i * 16U + lane;
+            src.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(mem.relayPayloadPtr + (t + 1U) * NATIVE_ROW - 32U));
+            DataCopy(tails[i * 8U], src, 8U);
         }
-        record.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rail));
-        AcquireRoutePackets(rail, bytes / RAIL_PACKET_BYTES, seq, ids);
-        DataCopy(ids, record, bytes / 4U);
         SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID2>();
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!(pending & (1U << i)) || tails.GetValue(i * 8U + 6U) != seq) continue;
+            pending &= ~(1U << i);
+            const uint32_t targets = tails.GetValue(i * 8U + 5U) & ~(1U << (c.rankId % 16U));
+            if (!targets) continue;
+            const uint32_t slot = issued % 3U;
+            const auto event = static_cast<TEventID>(3U + slot);
+            if (issued >= 3U) WaitFlag<HardEvent::MTE3_MTE2>(event);
+            LocalTensor<uint8_t> row(TPosition::VECCALC, 512U + slot * NATIVE_ROW, NATIVE_ROW);
+            PushRow(p, peers, row, c.rankId, source, i * 16U + lane, targets);
+            SetFlag<HardEvent::MTE3_MTE2>(event);
+            ++issued;
+        }
+        if (pending) RoceCheckWait(wait, source, nullptr, RoceWaitKind::Commit, 0U, pending);
     }
-    LocalTensor<uint8_t> row(TPosition::VECCALC, remote ? 16384U : p.tilingData->routeStripeUbOffset, NATIVE_ROW);
-    for (uint32_t t = lane; t < c.tokenNum; t += 16U) {
-        if (!(selected & (1U << (t / 16U)))) continue;
+    for (uint32_t i = 0; i < issued && i < 3U; ++i)
+        WaitFlag<HardEvent::MTE3_MTE2>(static_cast<TEventID>(3U + i));
+    SyncFuncStatic<HardEvent::S_MTE2, SYNC_EVENT_ID2>();
+}
+
+__aicore__ inline void SendNativeLane(const MoeStageCommonConfig& c, const Params& p, GM_ADDR* peers,
+                                     LocalTensor<int32_t> ids, uint32_t lane)
+{
+    if (lane >= c.tokenNum) return;
+    const auto& mem = p.peermemInfo;
+    const uint32_t host = c.rankId / 16U, paired = HierarchicalGateway(c.rankId);
+    const uint32_t count = (c.tokenNum - lane + 15U) / 16U, last = count - 1U;
+    uint32_t local[16], need = 0, priority = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t t = lane + 16U * i;
         uint32_t targets = 0;
         for (uint32_t k = 0; k < c.topK; ++k) {
-            const uint32_t slot = t * c.topK + k;
-            const uint32_t id = ids.GetValue(remote ? slot + slot / 127U : slot);
+            const uint32_t id = ids.GetValue(t * c.topK + k);
+            if (id >= 32U * c.moeExpertPerRank) continue;
             const uint32_t dst = id / c.moeExpertPerRank;
-            if (dst / 16U == c.rankId / 16U && dst != c.rankId && id % c.moeExpertPerRank == 0U)
-                targets |= 1U << (dst % 16U);
+            if (dst / 16U != host) need |= 1U << i;
+            if (id % c.moeExpertPerRank == 0U) targets |= 1U << dst;
         }
-        if (!targets) continue;
-        auto* packet = data + t * NATIVE_ROW;
-        if (remote) RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(packet + NATIVE_ROW) - 1, seq, source,
-                                   nullptr, lane + 1U);
-        GlobalTensor<uint8_t> src, dst;
-        src.SetGlobalBuffer(packet);
-        DataCopy(row, src, NATIVE_ROW);
-        SyncFuncStatic<HardEvent::MTE2_MTE3, SYNC_EVENT_ID3>();
-        for (uint32_t r = 0; r < 16U; ++r) {
-            if (!(targets & (1U << r))) continue;
-            dst.SetGlobalBuffer(peers[c.rankId / 16U * 16U + r] + offset + t * NATIVE_ROW);
-            DataCopy(dst, row, NATIVE_ROW);
+        local[i] = ((targets & ~(1U << c.rankId)) >> (host * 16U)) & 65535U;
+        const uint32_t remote = (targets >> ((1U - host) * 16U)) & 65535U;
+        if (!remote) continue;
+        priority |= 1U << i;
+        // All 5280 data bytes are occupied. Use the last packet's spare trailer words for
+        // the destination mask and row epoch. HNS orders the final 4 B fence on this SQ.
+        auto* end = reinterpret_cast<__gm__ int32_t*>(mem.dispatchPacketPtr + (t + 1U) * NATIVE_ROW);
+        WriteGmByPassDCache(end - 3, static_cast<int32_t>(remote));
+        WriteGmByPassDCache(end - 2, static_cast<int32_t>(p.tilingData->hierarchicalSequence));
+    }
+    DataSyncBarrier<MemDsbT::DDR>();
+    auto* roce = HierarchicalRoceScratch(p);
+    for (uint32_t pass = 0; pass < 2U; ++pass) {
+        const uint32_t rows = pass == 0U ? priority : need & ~priority & ~(1U << last);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!(rows & (1U << i))) continue;
+            const uint32_t offset = (lane + 16U * i) * NATIVE_ROW;
+            RocePutBytes(mem.relayPayloadPtr + offset, mem.dispatchPacketPtr + offset,
+                         i == last ? NATIVE_ROW - 4U : NATIVE_ROW, paired, roce, lane + 1U);
         }
+    }
+    const uint32_t bytes = ((need & ~priority) & (1U << last)) ? NATIVE_ROW : 4U;
+    const uint32_t offset = (lane + 16U * last + 1U) * NATIVE_ROW - bytes;
+    RocePutBytes(mem.relayPayloadPtr + offset, mem.dispatchPacketPtr + offset, bytes, paired, roce, lane + 1U);
+    LocalTensor<uint8_t> row(TPosition::VECCALC, p.tilingData->routeStripeUbOffset, NATIVE_ROW);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!local[i]) continue;
+        PushRow(p, peers, row, c.rankId, c.rankId, lane + 16U * i, local[i]);
         SyncFuncStatic<HardEvent::MTE3_MTE2, SYNC_EVENT_ID3>();
     }
 }
@@ -134,29 +196,7 @@ __aicore__ inline void NativeDispatch(uint32_t job, const MoeStageCommonConfig& 
             RocePutBytes(notices + (local + 1U) * 512U - words * 4U, src, words * 4U, peer, roce, lane + 1U);
         }
         SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID2>();
-        // Last fragment is the lane fence. Keep its data last even when it also hits E0.
-        constexpr uint32_t row = NATIVE_ROW;
-        PushE0(c, p, peers, ub.topkIdsTensor, lane, false);
-        uint32_t need = 0, priority = 0;
-        for (uint32_t t = lane; t < c.tokenNum; t += 16U) {
-            for (uint32_t k = 0; k < c.topK; ++k) {
-                const uint32_t id = ub.topkIdsTensor.GetValue(t * c.topK + k);
-                if (id / (16U * experts) != 1U - host) continue;
-                need |= 1U << (t / 16U);
-                if (id % experts == 0) priority |= 1U << (t / 16U);
-            }
-        }
-        for (uint32_t pass = 0; pass < 3U; ++pass) {
-            for (uint32_t t = lane; t < c.tokenNum; t += 16U) {
-                const uint32_t bit = 1U << (t / 16U);
-                if (pass != (t + 16U >= c.tokenNum ? 2U : (priority & bit) ? 0U : 1U)) continue;
-                if (!(need & bit) && pass != 2U) continue;
-                const uint32_t size = (need & bit) ? row : 32U;
-                const uint32_t offset = (t + 1U) * row - size;
-                RocePutBytes(mem.relayPayloadPtr + offset, mem.dispatchPacketPtr + offset,
-                             size, paired, roce, lane + 1U);
-            }
-        }
+        SendNativeLane(c, p, peers, ub.topkIdsTensor, lane);
         if (peer != paired) RoceFinishOutstanding(peer, roce, lane + 1U);
         return;
     }

@@ -355,33 +355,38 @@ def _signature(record):
     )
 
 
-# Each projection starts with a cache line (base, bits), followed by N16 x K512 blocks.
-_PANEL_BYTES = 64 + 4608 * 80 + 5120 * 40
+# Each K512 keeps its 4-bit stride even in 2-bit mode. The final K256 is half a block.
+_PANEL_BYTES = 64 + (4608 * 5120 + 5120 * 2304) // 64
 
 
-def _pack_panels(records, panels):
+def _pack_panels(records, panels, indices):
     import torch
 
-    valid = None
-    for record, panel in zip(records, panels, strict=True):
-        for _, scale in record[:2]:
+    for i in indices:
+        panel = panels[i]
+        for _, scale in records[i][:2]:
             n = scale.shape[1]
             raw = scale.view(torch.uint8).reshape(n, -1).int()
-            base, span = raw.min(), raw.max()
-            span = span - base
-            valid = span <= 15 if valid is None else valid & (span <= 15)
+            base = raw.min()
+            span = raw.max() - base
             narrow = span <= 3
-            delta = torch.nn.functional.pad(raw - base, (0, -raw.shape[1] % 16))
-            # Each K256 half is already in CATLASS nN order [N16 group, K64 pair, lane, byte].
-            codes = delta.view(n // 256, 16, 16, -1, 2, 4, 2).permute(0, 3, 4, 1, 5, 2, 6)
-            a, b, c, d = codes.reshape(-1, 4, 256).unbind(1)
-            packed = torch.stack((a + 16 * b, c + 16 * d), 1).flatten()
-            half = a.numel()
-            packed[:half] = torch.where(narrow, (a + 4 * b + 16 * c + 64 * d).flatten(), packed[:half])
-            panel[:2].copy_(torch.stack((base, 4 - 2 * narrow.int())))
-            panel[32:32 + packed.numel()].copy_(packed)
-            panel = panel[32 + packed.numel():]
-    return valid
+            panel[:3].copy_(torch.stack((base, narrow.int(), (span <= 15).int())))
+            delta = (raw - base).view(n // 256, 16, 16, -1)
+            slots = panel[32:32 + raw.numel() // 2].view(n // 256, -1)
+            full = raw.shape[1] // 16 * 16
+            for start, end, pairs in ((0, full, 8), (full, raw.shape[1], 4)):
+                if start == end:
+                    continue
+                # nN: [N16 group, K64 pair, column, byte] within each block.
+                codes = delta[..., start:end].reshape(n // 256, 16, 16, -1, pairs, 2).permute(0, 3, 1, 4, 2, 5)
+                a, b, c, d = codes.reshape(-1, 4, 256).unbind(1)
+                packed = torch.stack((a + 16 * b, c + 16 * d), 1).reshape(-1, pairs * 256)
+                half = packed[:, :pairs * 128]
+                half.copy_(torch.where(narrow, (a + 4 * b + 16 * c + 64 * d).reshape_as(half), half))
+                slots[:, start * 128:end * 128].copy_(packed.reshape(n // 256, -1))
+            panel = panel[32 + raw.numel() // 2:]
+    # Eligibility is layer-wide, including experts outside a partial update.
+    return (panels[:, 2] & panels[:, 32 + 4608 * 80 + 2]).all()
 
 
 class PreparedWeights:
@@ -427,6 +432,14 @@ class PreparedWeights:
             self._publish_tables()
             self.storage_bases.update(t.data_ptr() for t in self._tables.values())
         self.commit_prepared_update()
+
+    @property
+    def native_n256(self):
+        return self.use_routed_n256
+
+    @property
+    def _table(self):
+        return self._tables.get(True)
 
     def _addresses(self):
         return tuple(
@@ -506,6 +519,8 @@ class PreparedWeights:
     def expert_views(self, expert=None, *, layout=None):
         import torch
 
+        if self.use_routed_n256 and layout == "n256":
+            layout = "fused"
         layout = layout or ("fused" if self.fused_only else "planar")
         if self.fused_only and layout != "fused":
             raise ValueError("no planar storage for fused-only experts")
@@ -573,7 +588,7 @@ class PreparedWeights:
             self._publish_tables()
             self._dirty_tables = False
         if self.use_routed_n256:
-            valid = _pack_panels(self._records, self._panels)
+            valid = _pack_panels(self._records, self._panels, self._pending or range(self.count))
             self._tables[True][6, 0].copy_(valid.to(self._tables[True].dtype) * self._panels.data_ptr())
         for fused, pairs in self._stacked.items():
             for dest, source in zip(pairs, self._stack_pairs(fused)):
@@ -688,13 +703,17 @@ class PreparedWeights:
 
     @_mutation
     def refresh_gmm1(self, indices=None, experts=None, *, source_layout=None, source=None):
-        if self.fused_only:
+        if self.fused_only and not self.use_routed_n256:
             raise ValueError("fused-only weights have no alternate GMM1 layout")
         if isinstance(indices, str):
             source, indices = indices, experts
         elif experts is not None:
             indices = experts
-        source = source_layout or source or "planar"
+        source = source_layout or source or ("n256" if self.use_routed_n256 else "planar")
+        if self.use_routed_n256:
+            if source not in ("n256", "fused"):
+                raise ValueError("N256 requires an n256 or fused source")
+            source = "fused"
         self._check_bindings()
         if source not in ("planar", "fused"):
             raise ValueError("source must be planar or fused")

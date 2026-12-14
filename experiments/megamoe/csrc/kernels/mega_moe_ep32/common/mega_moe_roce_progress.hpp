@@ -76,7 +76,16 @@ __aicore__ inline uint32_t RoceProgressReady(uint32_t peer, uint32_t qpIndex, __
             break;
         }
         const auto previous = static_cast<uint16_t>(completedSqTail - 1U);
-        completedSqTail += static_cast<uint16_t>(cqe->wqe_counter - previous);
+        const uint32_t advance = static_cast<uint16_t>(cqe->wqe_counter - previous);
+#ifdef DEEPEP_EP32_NATIVE
+        // A signalled WQE can cover preceding unsignalled writes, but never pass the sampled head.
+        if (!advance || advance > targetHead - completedSqTail) {
+            aclshmemi_roce_hns_1825_dump_cqe(cqe);
+            failed = true;
+            break;
+        }
+#endif
+        completedSqTail += advance;
     }
     if (reclaimed != 0U) {
         aclshmemi_roce_ring_cq_doorbell<aclshmemi_rdma_backend_t::HNS_1825>(peer, qpIndex, tail, ub64, ub32, syncId);

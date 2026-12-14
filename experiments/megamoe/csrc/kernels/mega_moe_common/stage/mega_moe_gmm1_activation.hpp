@@ -1107,7 +1107,7 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
 #ifdef DEEPEP_EP32_NATIVE
     gmmAddrInfo.expert = state.expertIdx;
 #ifdef DEEPEP_EP32_N256
-    gmmAddrInfo.panel = weights.panels ? weights.panels + state.expertIdx * 573504U : nullptr;
+    gmmAddrInfo.panel = weights.panels ? weights.panels + state.expertIdx * 553024U : nullptr;
 #endif
 #endif
     int64_t expertOffset = state.expertIdx;

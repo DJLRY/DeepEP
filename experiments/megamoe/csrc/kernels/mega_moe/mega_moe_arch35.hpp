@@ -154,13 +154,38 @@ protected:
 #endif
     HostClosureCursor hostClosure_{};
     uint32_t confirmedPayloadLanes_ = 0U;
+#if defined(DEEPEP_EP32_NATIVE) && defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
+    bool ackPosted_ = false;
+    // QP1 owner only. Acquire even the empty-lane fences before releasing the peer's
+    // input rows. This gives each 4 B fence a reader, including lanes with no routes.
+    __aicore__ inline bool TryPostReaderAck()
+    {
+        if (ackPosted_) return true;
+        if (!ProgressHostClosure(params_, rankId_, false, hostClosure_)) return false;
+        confirmedPayloadLanes_ = ProbePayloadLanes(commonConfig_, params_, confirmedPayloadLanes_);
+        if (confirmedPayloadLanes_ != 0xffffU) return false;
+        // HNS does not use NetPayloadCommit. The next write to this word (or any
+        // partial source) follows paired metadata proving consumption of the old ACK and outputs.
+        auto* source = HierarchicalPayloadCommit(params_, 0U);
+        WriteGmByPassDCache(source, static_cast<int32_t>(params_.tilingData->hierarchicalSequence));
+        DataSyncBarrier<MemDsbT::DDR>();
+        RocePublishCommit(params_.peermemInfo.combineReduceCommitPtr, reinterpret_cast<GM_ADDR>(source),
+                          HierarchicalGateway(rankId_), HierarchicalRoceScratch(params_), 1U);
+        ackPosted_ = true;
+        return true;
+    }
+#endif
     __aicore__ inline void ProgressGatewayHint(bool readersDone = false)
     {
 #if defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
         if constexpr (g_coreType == AIC) return;
         if (readersDone && aivJob_.jobIndex == 1U &&
             UseInputEarlyClosure(params_.tilingData, params_.inputScaleGmAddr != nullptr))
+#ifdef DEEPEP_EP32_NATIVE
+            TryPostReaderAck();
+#else
             ProgressHostClosure(params_, rankId_, false, hostClosure_);
+#endif
         if (UseHierarchicalRoce(params_.tilingData))
             FinishHierarchicalDispatch(aivJob_, commonConfig_, params_,
                                        &confirmedPayloadLanes_);
@@ -910,7 +935,18 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertTail
         }
         if constexpr (g_coreType == AIC || CombineQuantMode != COMBINE_NO_QUANT) {
             // Only AIC consumes shared activation, whose K tiles may come from any AIV1.
+#ifdef DEEPEP_EP32_NATIVE
+            // G00..17 finish shared SwiGLU before their first routed weight prologue.
+            // A single E0 slice starts at G00 and has exactly these 18 consumers.
+            const auto rows = GetExpertTokenCountFromWorkspace(workspace.expertRevTokenNumsPtr, countWorkspace_,
+                                                                commonConfig_.moeExpertPerRank, 0U);
+            auto* e0 = reinterpret_cast<__gm__ int32_t*>(workspace.flagActivationToGmm2Ptr);
+            if (commonConfig_.moeExpertPerRank != 13U || !rows || rows > GMM1_TILE_M ||
+                ReadGmByPassDCache(e0) != 18)
+                WaitForAllCoreFlags(workspace.flagSharedActivationDonePtr, 18U);
+#else
             WaitForAllCoreFlags(workspace.flagSharedActivationDonePtr, blockNum_);
+#endif
         }
         // Non-quantized AIV0 enters the weight prologue directly after the previous
         // prologue drains. Existing AIC/AIV0 credits protect L1 reuse without a GM gate.
@@ -1135,8 +1171,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
     constexpr bool earlyMetadata = false;
 #endif
     if constexpr (g_coreType == AIV) {
-#ifdef DEEPEP_EP32_NATIVE
-        // Retire the previous return source before this QP can be reused by the input and return stages.
+#if defined(DEEPEP_EP32_NATIVE) && !defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
         if (GetSubBlockIdx() == 1U)
             RoceFinishOutstanding(HierarchicalGateway(rankId_), HierarchicalRoceScratch(params_), blockIdx_ + 1U);
 #endif
@@ -1351,7 +1386,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
     if constexpr (g_coreType == AIV) {
         if (GetSubBlockIdx() == 1U && (blockIdx_ < 5U || (blockIdx_ >= 16U && blockIdx_ != 20U))) {
             const uint32_t lane = blockIdx_ < 5U ? blockIdx_ : blockIdx_ < 20U ? blockIdx_ - 11U : blockIdx_ - 12U;
-            PushE0(commonConfig_, params_, g_winRankAddr_, sendMaskScratch_.topkIdsTensor, lane, true);
+            ForwardPriority(commonConfig_, params_, g_winRankAddr_, lane);
         }
     }
     WaitUntilGmFlagEquals(ClosureSlot(params_, PLAN_FLAG_SLOTS), params_.tilingData->hierarchicalSequence);
@@ -1434,7 +1469,16 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
         const bool early = UseInputEarlyClosure(params_.tilingData, params_.inputScaleGmAddr != nullptr);
         if (early) {
             if (GetSubBlockIdx() == 1U) PublishCoreClosure(params_, blockIdx_, true);
-            if (aivJob_.jobIndex == 1U) CloseHost(params_, rankId_, false, hostClosure_);
+            if (aivJob_.jobIndex == 1U) {
+#if defined(DEEPEP_EP32_NATIVE) && defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
+                RoceWaitState wait;
+                while (!TryPostReaderAck())
+                    RoceCheckWait(wait, HierarchicalGateway(rankId_), HierarchicalRoceScratch(params_),
+                                  RoceWaitKind::Commit, 0xffffU, confirmedPayloadLanes_, nullptr, 1U);
+#else
+                CloseHost(params_, rankId_, false, hostClosure_);
+#endif
+            }
             const uint32_t producerCoordinator =
                 params_.tilingData->aicNum > 16U ? 32U : (UseAiv0CombineOwners(params_.tilingData) ? 3U : 0U);
             if (aivJob_.jobIndex == producerCoordinator) CloseHost(params_, rankId_, true, hostClosure_);
@@ -1446,22 +1490,16 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
             DrainHierarchicalReducedCombine(commonConfig_, params_, hierarchicalCombine_,
                                             HierarchicalCombineLane(params_.tilingData, aivJob_.jobIndex),
                                             HierarchicalRoceScratch(params_));
-#ifdef DEEPEP_EP32_NATIVE
-            if (blockIdx_ == 0U) {
-#else
+#ifndef DEEPEP_EP32_NATIVE
             if (early) {
-#endif
                 const uint32_t lane = HierarchicalCombineLane(params_.tilingData, aivJob_.jobIndex);
                 WaitUntilGmFlagEquals(ClosureSlot(params_, 96U), params_.tilingData->hierarchicalSequence);
                 RocePublishCommit(params_.peermemInfo.combineReduceCommitPtr + lane * HIERARCHICAL_FLAG_BYTES,
                                   reinterpret_cast<GM_ADDR>(
                                       HierarchicalSignalAddress(params_.peermemInfo, HierarchicalSignal::Sequence)),
                                   HierarchicalGateway(rankId_), HierarchicalRoceScratch(params_), lane + 1U);
-#ifdef DEEPEP_EP32_NATIVE
-                // The ACK borrows Sequence, which the next local packer may overwrite.
-                RoceFinishOutstanding(HierarchicalGateway(rankId_), HierarchicalRoceScratch(params_), lane + 1U);
-#endif
             }
+#endif
         }
 #endif
         timer_.Start(AscendTimer::AIV_EXPORT_SYNC);

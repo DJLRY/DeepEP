@@ -20,7 +20,7 @@ inline int64_t LayoutArena(int64_t world, int64_t experts, int64_t tokens, int64
         return start;
     };
     const int64_t slot =
-        CalcRailTopkIdsSlotDataBytes(tokens, topk) + (roce ? CalcCombineWeightsBytes(tokens, topk) : 0);
+        CalcRailTopkIdsSlotDataBytes(tokens, topk, native) + (roce ? CalcCombineWeightsBytes(tokens, topk) : 0);
     const int64_t rails = CalcServerNum(world, RailServerSize(static_cast<uint32_t>(ranks_per_node)));
     out.counts = reserve(CalcMteExpertCountRecvSize(experts, world)) - dump;
     out.rail = reserve(rails * slot) - dump;
@@ -28,7 +28,7 @@ inline int64_t LayoutArena(int64_t world, int64_t experts, int64_t tokens, int64
     out.ready = reserve(roce ? 16 * 512 : 0) - dump;
     out.commit = reserve(roce ? (native ? 28 : HIERARCHICAL_COMBINE_QPS) * 512 : 0) - dump;
     out.compact = reserve(roce ? (1 + 2 * tokens) * 4 : 0) - dump;
-    out.gather = reserve(roce ? world * CalcRailTopkIdsSlotDataBytes(tokens, topk) + (native ? 32 * 512 : 0) : 0) - dump;
+    out.gather = reserve(roce ? world * CalcRailTopkIdsSlotDataBytes(tokens, topk, native) + (native ? 32 * 512 : 0) : 0) - dump;
     out.closure = reserve(roce ? (PLAN_FLAG_SLOTS + (native ? 1U + BF16_DECODE_AICS : 0U)) * HIERARCHICAL_FLAG_BYTES : 0) - dump;
     control_bytes = offset;
     const int64_t origin = private_offset + dump;
