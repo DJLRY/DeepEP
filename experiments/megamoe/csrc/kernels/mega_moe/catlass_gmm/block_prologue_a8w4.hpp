@@ -213,57 +213,60 @@ public:
         auto ub = [&](uint32_t offset) __aicore__ {
             return params.resource.ubBuf.template GetBufferByByte<uint8_t>(offset);
         };
+        // One W4 lookahead needs only two packed slots. KiB: packed [0,64), expanded [64,192),
+        // codes [192,204), decoded scales [204,224). The scale DMA events never alias a W4 slot.
+        static_assert(ArchTag::UB_SIZE >= 224U * 1024U);
+        constexpr uint16_t codeSlot = 3, scaleSlot = 2;
+        auto codes = ub(192U * 1024U);
+        auto decoded = ub(204U * 1024U);
         auto prefetch = [&](uint32_t i) __aicore__ {
-            WaitFlag<HardEvent::V_MTE2>(i % 3U);
-            DataCopy(ub(i % 3U * 32768U), w[i * 32768U], 32768U);
-            SetFlag<HardEvent::MTE2_V>(i % 3U);
+            WaitFlag<HardEvent::V_MTE2>(i & 1U);
+            DataCopy(ub((i & 1U) * 32768U), w[i * 32768U], 32768U);
+            SetFlag<HardEvent::MTE2_V>(i & 1U);
         };
         prefetch(0);
         for (uint32_t i = 0; i < Steps; ++i) {
-            const uint32_t in = i % 3U, out = i & 1U, spare = (i + 2U) % 3U;
+            const uint32_t slot = i & 1U;
             const bool refresh = i % window == 0;
-            // Only current and next FP4 are live. Borrow the third slot until the VF consumes the codes.
-            auto codes = ub(spare * 32768U);
-            auto decoded = ub(224U * 1024U);
             if (refresh) {
-                WaitFlag<HardEvent::V_MTE2>(spare);
+                WaitFlag<HardEvent::V_MTE2>(codeSlot);
                 auto src = scales[i * 1024U];
                 if (narrow) {
                     DataCopy(codes, src, DataCopyParams{window / 2U, 32U, 32U, 0U});
                     if constexpr (Steps == 9) DataCopy(codes[4096U], src[8192U], 512U);
                 } else DataCopy(codes, src, window * 1024U);
-                SetFlag<HardEvent::MTE2_V>(spare);
+                SetFlag<HardEvent::MTE2_V>(codeSlot);
             }
             if (i + 1U < Steps) prefetch(i + 1U);
-            auto packed = ub(in * 32768U);
-            auto expanded = ub(96U * 1024U + out * 65536U);
-            WaitFlag<HardEvent::MTE2_V>(in);
-            WaitFlag<HardEvent::MTE3_V>(out);
+            auto packed = ub(slot * 32768U);
+            auto expanded = ub(64U * 1024U + slot * 65536U);
+            WaitFlag<HardEvent::MTE2_V>(slot);
+            WaitFlag<HardEvent::MTE3_V>(slot);
             PackedNzFp4::RegComputeNz<true, 1>(reinterpret_cast<__ubuf__ uint8_t*>(packed.GetPhyAddr()),
                                                reinterpret_cast<__ubuf__ uint8_t*>(expanded.GetPhyAddr()), 128);
-            SetFlag<HardEvent::V_MTE2>(in);
+            SetFlag<HardEvent::V_MTE2>(slot);
             if (refresh) {
-                WaitFlag<HardEvent::MTE2_V>(spare);
-                WaitFlag<HardEvent::MTE3_V>(2);
+                WaitFlag<HardEvent::MTE2_V>(codeSlot);
+                WaitFlag<HardEvent::MTE3_V>(scaleSlot);
                 auto* src = reinterpret_cast<__ubuf__ uint8_t*>(codes.GetPhyAddr());
                 auto* dst = reinterpret_cast<__ubuf__ uint8_t*>(decoded.GetPhyAddr());
                 if (narrow) ExpandScale<2>(src, dst, header & 255U, window);
                 else ExpandScale<4>(src, dst, header & 255U, window);
-                SetFlag<HardEvent::V_MTE2>(spare);
-                SetFlag<HardEvent::V_MTE3>(2);
+                SetFlag<HardEvent::V_MTE2>(codeSlot);
+                SetFlag<HardEvent::V_MTE3>(scaleSlot);
                 CrossCoreWaitFlag<SYNC_MODE, PIPE_MTE3>(Plan::scaleFree + scaleBank);
-                WaitFlag<HardEvent::V_MTE3>(2);
+                WaitFlag<HardEvent::V_MTE3>(scaleSlot);
                 DataCopy(params.resource.l1Buf.template GetBufferByByte<uint8_t>(Plan::sb + scaleBank * 20480U),
                          decoded, window * 2048U);
-                SetFlag<HardEvent::MTE3_V>(2);
+                SetFlag<HardEvent::MTE3_V>(scaleSlot);
                 scaleBank ^= 1U;
             }
-            SetFlag<HardEvent::V_MTE3>(out);
+            SetFlag<HardEvent::V_MTE3>(slot);
             CrossCoreWaitFlag<SYNC_MODE, PIPE_MTE3>(Plan::free + l1BListId);
-            WaitFlag<HardEvent::V_MTE3>(out);
+            WaitFlag<HardEvent::V_MTE3>(slot);
             DataCopy(params.resource.l1Buf.template GetBufferByByte<uint8_t>(l1BListId * 65536U), expanded,
                      DataCopyParams{1U, 2048U, 0U, 0U});
-            SetFlag<HardEvent::MTE3_V>(out);
+            SetFlag<HardEvent::MTE3_V>(slot);
             CrossCoreSetFlag<SYNC_MODE, PIPE_MTE3>(Plan::ready + l1BListId);
             l1BListId = (l1BListId + 1U) % Plan::stages;
         }
