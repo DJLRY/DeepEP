@@ -209,6 +209,7 @@ public:
         w.SetGlobalBuffer(weights);
         w.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         scales.SetGlobalBuffer(panel + 32U + tile * Steps * 1024U);
+        scales.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         auto ub = [&](uint32_t offset) __aicore__ {
             return params.resource.ubBuf.template GetBufferByByte<uint8_t>(offset);
         };
