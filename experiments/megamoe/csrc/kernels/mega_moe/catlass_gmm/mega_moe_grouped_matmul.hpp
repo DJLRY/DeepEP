@@ -4,6 +4,7 @@
 #define MEGA_MOE_CATLASS_GROUPED_MATMUL_H
 
 #include "kernels/mega_moe_common/common/mega_moe_types.hpp"
+#include "kernels/mega_moe_common/common/ascend_timer_v2_device.hpp"
 #include "catlass/gemm/block/block_mmad.hpp"
 #include "catlass/gemm/gemm_type.hpp"
 #include "block_mmad_a8w4.hpp"
@@ -110,6 +111,9 @@ class A8W4MatmulPipeline {
     uint32_t depth_ = 2;
 #ifdef DEEPEP_EP32_N256
     GM_ADDR panel_ = nullptr;
+#ifdef DEEPEP_MEGAMOE_TIMER
+    AscendTimerDevice* compactTimer_ = nullptr;
+#endif
 #endif
 #ifdef DEEPEP_MEGAMOE_ROCE
     bool bypassWeight_ = false;
@@ -168,6 +172,9 @@ public:
         if (depth != depth_) End();
         depth_ = depth;
         panel_ = compact ? addr.panel : nullptr;
+#ifdef DEEPEP_MEGAMOE_TIMER
+        compactTimer_ = compact ? addr.timer : nullptr;
+#endif
         if constexpr (g_coreType == AscendC::AIC) block_.compact = compact;
 #endif
 #ifdef DEEPEP_EP32_NATIVE
@@ -235,8 +242,15 @@ protected:
         auto tileSA = tla::GetTile(sa, tla::MakeCoord(m, 0), tla::MakeShape(rows, config_.scaleK));
         auto tileSB = tla::GetTile(sb, tla::MakeCoord(0, weightN), tla::MakeShape(config_.scaleK, cols));
         auto tileC = tla::GetTile(c, tla::MakeCoord(m, outputN), tla::MakeShape(rows, cols));
-        return block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB, config_.m < 256U,
-                      credit, sequence);
+        const bool direct = block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB,
+                                   config_.m < 256U, credit, sequence);
+#if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_EP32_N256)
+        if (compactTimer_) {
+            using T = AscendTimerDevice;
+            ++compactTimer_->native[config_.k == 2304U ? T::DownGm : direct ? T::UpUb : T::UpGm];
+        }
+#endif
+        return direct;
     }
 
     __aicore__ inline void DequantizeWeight(uint32_t weightN, uint32_t rows, uint32_t cols)

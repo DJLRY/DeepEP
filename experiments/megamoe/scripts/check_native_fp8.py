@@ -11,6 +11,7 @@ from check_ep32_replay import DeviceCase, StoreGroup, SymmBuffer, WORLD, _extens
 from deep_ep_experimental.megamoe import renew_ep32_epoch
 from deep_ep_experimental.megamoe.performance import read_kernel_samples
 from deep_ep_experimental.megamoe.reference import error_metrics, make_weights, native_stair
+from deep_ep_experimental.megamoe.timer.protocol import COUNTERS_PER_CORE, DYNAMIC_NAMES, FIXED_NAMES, MAX_DYNAMIC_ITER
 
 BATCHES = {416: (6, 24, 48, 72, 95, 96, 97, 120, 127, 144, 256), 128: (5, 20, 40, 60, 80, 96, 100, 120, 127, 256)}
 
@@ -21,7 +22,7 @@ def samples(e, batches, dense, sweep=True):
             if not sweep or bs in BATCHES[e] or dense == (mode == "dense"):
                 yield bs, mode
         if bs == 96:
-            for mode in ("same", "different", "m32", "m33", "m48", "m49", "m64", "m65"):
+            for mode in ("same", "different", "m32", "m33", "m48", "m49", "m64", "m65", "mixed", "local"):
                 yield bs, mode
 
 
@@ -33,9 +34,11 @@ def config(e):
 
 def fixture(e, rank, bs, mode="dense"):
     x, sf, ids, coeff = native_stair(rank, bs, e == 128)
-    if mode.startswith("m") or mode in ("same", "different"):
+    local = e // WORLD
+    if mode in ("mixed", "local"):
+        ids[:] = (rank if mode == "local" else rank ^ 16) * local + np.arange(ids.shape[1])
+    elif mode.startswith("m") or mode in ("same", "different"):
         # One remote source per destination, with a known E0 count on every rank.
-        local = e // WORLD
         peer = rank ^ 16
         ids[:] = peer * local + np.arange(1, ids.shape[1] + 1)
         count = int(mode[1:]) if mode.startswith("m") else bs
@@ -53,8 +56,10 @@ def fixture(e, rank, bs, mode="dense"):
         masked.fill(-1)
     elif mode == "scatter":
         masked.ravel()[1::3] = -1
+    elif mode == "mixed":
+        for i, count in enumerate((32, 33, 0, 48, 49, 0)[:ids.shape[1]]):
+            masked[count:, i] = -1
     elif mode == "swap":
-        local = e // WORLD
         masked += (ids % local == 0).astype(np.int32) - (ids % local == 1)
     return (x, sf, masked, coeff), (x, sf, ids, np.where(masked < 0, 0, coeff))
 
@@ -89,32 +94,72 @@ def memory(log, label):
     log[label] = [torch.npu.memory_allocated(), torch.npu.memory_reserved(), torch.npu.max_memory_allocated()]
 
 
+def native_hits(timer):
+    names = ("up_ub", "up_gm", "down_gm", "senders", "forwarders", "helper_slices", "local_first")
+    start = 2 * (len(FIXED_NAMES) + len(DYNAMIC_NAMES) * MAX_DYNAMIC_ITER)
+    cores = timer[:84 * COUNTERS_PER_CORE].view(84, -1)
+    return dict(zip(names, cores[:, start:start + len(names)].cpu().numpy().sum(0).tolist()))
+
+
+def change_panel(cases, mode, saved):
+    # E0 first gate block has the same fused scale order on both arms.
+    for native, ref in cases.values():
+        for owner in (native.routed, ref.routed):
+            sf = owner.expert_views(0, layout="fused")["l1"][1][:128].view(torch.uint8)
+            if mode == "wide":
+                saved[id(owner)] = sf.clone(), owner._addresses(), owner._tables[True].data_ptr()
+            original, addresses, table = saved[id(owner)]
+            if mode == "repack":
+                sf.copy_(original)
+            else:
+                sf.fill_(112 if mode == "wide" else 95)
+            owner.refresh_gmm1([0], source_layout="fused")
+            assert (addresses, table) == (owner._addresses(), owner._tables[True].data_ptr())
+        w = native.routed
+        assert w._tables[True][6, 0].item() == (0 if mode == "fallback" else w._panels.data_ptr())
+        assert w._panels[0, 1].item() == int(mode == "repack")
+
+
 def check(args, group, buffers, cases, log, stream):
     rank, graphs = group.rank(), {}
+    timer = buffers[0].allocate_timer() if buffers[0].timer_enabled else None
     for e, (native, ref) in cases.items():
         for dtype in (torch.int32, torch.int64):
             ids = native.buf.topk_idx.to(dtype)
             native.buf.topk_idx = ids
             ref.buf.topk_idx = ref.buf.topk_idx.to(dtype)
             for bs, mode in samples(e, args.batches[e], dtype == torch.int32, args.sweep):
+                key = log["pending"] = f"{e}/{dtype}/{bs}/{mode}"
                 sample, baseline = fixture(e, rank, bs, mode)
+                stats = native.expected_counts(sample[2])
+                report = log[key] = dict(rows=stats.tolist(), ids=golden.digest(sample[2]), inputs=golden.digest(*sample))
                 install(native.buf, sample)
                 install(ref.buf, baseline)
                 ref.forward(bs, stats=False)
                 native.counts.fill_(7)
                 native.y[:bs].fill_(float("nan"))
-                native.forward(bs)
+                native.forward(bs, timer=timer)
                 actual = native.y[:bs].float().cpu().numpy()
                 expected = ref.y[:bs].float().cpu().numpy()
-                stats = native.expected_counts(sample[2])
                 np.testing.assert_array_equal(native.counts.cpu().numpy(), stats + 7)
                 variant = native.buf._plan.ep32_variant
-                assert "fp8_" in variant and "_n256" in variant and ("_i64" in variant) == (dtype == torch.int64)
-                report = dict(variant=variant, ids=golden.digest(sample[2]), inputs=golden.digest(*sample),
+                assert "fp8_" in variant and "_n256" in variant and "_acc" in variant
+                assert ("_i64" in variant) == (dtype == torch.int64)
+                report.update(variant=variant,
                               output=golden.digest((actual.view(np.uint32) >> 16).astype("<u2")),
                               different=int((actual.view(np.uint32) != expected.view(np.uint32)).sum()),
                               **error_metrics(actual, expected))
-                log[f"{e}/{dtype}/{bs}/{mode}"] = report
+                if timer is not None:
+                    hits = report["hits"] = native_hits(timer)
+                    if stats.max() <= 256:
+                        eligible = np.count_nonzero((stats >= 33) & (stats <= 48))
+                        assert hits["up_ub"] + hits["up_gm"] == 18 * eligible, report
+                        assert hits["down_gm"] == 20 * eligible, report
+                    if e == 416 and bs == 96:
+                        assert hits["senders"] == hits["forwarders"] == 16, report
+                other = log.get(f"{e}/{torch.int32}/{bs}/{mode}")
+                if dtype == torch.int64 and other:
+                    assert other["output"] == report["output"], report
                 if args.golden and mode == "dense":
                     spec = golden.contract(config(e), WORLD, bs, "fp8", "stair", 0)
                     cpu, counts, _ = golden.load(args.golden, spec, rank)
@@ -123,36 +168,46 @@ def check(args, group, buffers, cases, log, stream):
                     report["mixed"] = float(np.max(np.abs(actual - cpu) / np.maximum(1, np.abs(cpu))))
                     assert report["mixed"] <= 0.1, report
                 assert report["finite"] and not report["different"], report
+                log["last_pass"] = log.pop("pending")
             # Retain each captured input address, including both ID widths.
-            install(native.buf, fixture(e, rank, 96)[0])
-            native.counts.zero_()
-            native.forward(96)
-            stream.synchronize()
-            graphs[e, dtype] = ids, capture(stream, lambda: native.forward(96))
+            for bs in args.graph_batches:
+                log["pending"] = f"capture/{e}/{dtype}/{bs}"
+                install(native.buf, fixture(e, rank, bs)[0])
+                native.counts.zero_()
+                native.forward(bs)
+                stream.synchronize()
+                graphs[e, dtype, bs] = ids, capture(stream, lambda: native.forward(bs))
+                log["last_pass"] = log.pop("pending")
     memory(log, "captured")
-    for mode in ("dense", "scatter", "empty", "hot", "swap", "restore"):
+    saved = {}
+    panel_modes = ("wide", "fallback", "repack")
+    for mode in ("dense", "scatter", "empty", "hot", "swap", "restore", *panel_modes):
         if mode in ("empty", "restore"):
             renew_ep32_epoch(*buffers)
         if mode in ("swap", "restore"):
             for native, _ in cases.values():
                 swap(native.routed)
-        for (e, dtype), (ids, graph) in graphs.items():
+        if mode in panel_modes:
+            change_panel(cases, mode, saved)
+        for (e, dtype, bs), (ids, graph) in graphs.items():
             native, ref = cases[e]
-            bs = 96
+            key = log["pending"] = f"graph/{e}/{dtype}/{bs}/{mode}"
             ref.buf.topk_idx = ref.buf.topk_idx.to(dtype)
             native.buf.topk_idx = ids
-            sample, baseline = fixture(e, rank, bs, mode)
+            sample, baseline = fixture(e, rank, bs, "m33" if mode in panel_modes else mode)
             install(native.buf, sample)
             install(ref.buf, baseline)
             ref.forward(bs, stats=False)
             native.counts.fill_(9)
-            native.y[:bs].fill_(float("nan"))
-            graph.replay()
-            graph.replay()
-            np.testing.assert_array_equal(native.counts.cpu().numpy(), 9 + 2 * native.expected_counts(sample[2]))
-            assert torch.isfinite(native.y[:bs]).all() and torch.equal(
-                native.y[:bs].view(torch.int16), ref.y[:bs].view(torch.int16)), (mode, e, dtype)
-            log[f"graph/{e}/{dtype}/{mode}"] = True
+            stats = native.expected_counts(sample[2])
+            for repeat in (1, 2):
+                native.y[:bs].fill_(float("nan"))
+                graph.replay()
+                np.testing.assert_array_equal(native.counts.cpu().numpy(), 9 + repeat * stats)
+                assert torch.isfinite(native.y[:bs]).all() and torch.equal(
+                    native.y[:bs].view(torch.int16), ref.y[:bs].view(torch.int16)), (key, repeat)
+                log[key] = repeat
+            log["last_pass"] = log.pop("pending")
     memory(log, "updated")
     graph.replay()  # destroy must wait for the last queued replay
 
@@ -201,13 +256,14 @@ def profile(group, banks, bs, stream, path):
                 banks[i % 40].forward(bs, stats=False)
             stream.synchronize()
             session.step()
-        trace = read_kernel_samples(directory, 160 - first)
+        trace = read_kernel_samples(directory, 160 - first, gate_calibration=len(calibration))
         variant = banks[0].buf._plan.ep32_variant
         signatures = {(s["stream_id"], s["device_id"], s["name"]) for s in trace}
         symbol = "mega_moe_jit" if variant == "mega_moe_ep32" else variant
         if len(signatures) != 1 or not trace[0]["stream_id"] or symbol not in trace[0]["name"]:
             raise RuntimeError(f"Expected one stream running {variant}, got {signatures}")
         raw = dict(us=[s["duration_us"] for s in trace], rtt_ns=rtt, offset_ns=offset, bound_ns=rtt / 2,
+                   gate_gap_us=[s["gate_gap_us"] for s in trace], device=trace[0]["device_id"],
                    start_ns=start, first=first, stream=trace[0]["stream_id"], kernel=trace[0]["name"],
                    error_us=((ticks[first:, 1].cpu().numpy() - targets) / 1000).tolist())
         (directory / "raw.json").write_text(json.dumps(raw))
@@ -297,17 +353,20 @@ def run(args, group):
                 if ref:
                     plain, _ = prepare_bank(raw, False, torch)
                     cases[e] = banks[0], DeviceCase(ref, config(e), "fp8", group, plain, s)
-                    small = SymmBuffer(group, **config(e)["model"], num_max_tokens_per_rank=96, base=buffers[0])
-                    sample = fixture(e, rank, 96)[0]
+                    bs = args.graph_batches[0]
+                    log["pending"] = f"view/{e}/{bs}"
+                    small = SymmBuffer(group, **config(e)["model"], num_max_tokens_per_rank=bs, base=buffers[0])
+                    sample = fixture(e, rank, bs, "local")[0]
                     install(small, sample)
                     install(buf, sample)
                     case = DeviceCase(small, config(e), "fp8", group, plain, s)
                     case.counts = torch.zeros(plain.count + 1, device="npu", dtype=torch.int32)[1:]
-                    case.forward(96)
-                    banks[0].forward(96, stats=False)
-                    assert torch.equal(case.y.view(torch.int16), banks[0].y[:96].view(torch.int16))
+                    case.forward(bs)
+                    banks[0].forward(bs, stats=False)
+                    assert torch.equal(case.y[:bs].view(torch.int16), banks[0].y[:bs].view(torch.int16))
                     np.testing.assert_array_equal(case.counts.cpu().numpy(), case.expected_counts(sample[2]))
                     small.destroy()
+                    log["last_pass"] = log.pop("pending")
                     if getattr(r, "native_n256", False):
                         before = r._addresses(), r._table.data_ptr()
                         r.update(*plain.expert_views(layout="planar"), input_layout="planar_nz")
@@ -315,6 +374,7 @@ def run(args, group):
                         r.update_experts([0], *first, input_layout="prepared")
                         r.refresh_gmm1([0], source_layout="n256")
                         assert before == (r._addresses(), r._table.data_ptr())
+                        assert r._table[6, 0].item() == r._panels.data_ptr()
                 del raw, shared
                 memory(log, f"released/{e}")
                 if not ref:
@@ -347,17 +407,22 @@ if __name__ == "__main__":
     parser.add_argument("--install-root", type=Path)
     parser.add_argument("--model", choices=("main", "draft", "both"), default="both")
     parser.add_argument("--arm", choices=("native", "ordinary", "plain"), default="native")
-    parser.add_argument("--capacity", type=int, choices=(96, 256), default=256)
+    parser.add_argument("--capacity", type=int, default=256)
     parser.add_argument("--bs", type=int, nargs="+")
+    parser.add_argument("--graph-bs", type=int, nargs="+")
     parser.add_argument("--sweep", action="store_true")
     args = parser.parse_args()
     models = {"main": [416], "draft": [128], "both": [416, 128]}[args.model]
     if args.sweep and (args.bs or args.capacity != 256):
         parser.error("--sweep requires capacity 256 and selects all batches")
-    if args.bs and any(not 1 <= bs <= args.capacity for bs in args.bs):
+    if not 1 <= args.capacity <= 256:
+        parser.error("capacity must be in [1, 256]")
+    default_graph = args.bs[:1] if args.bs else [min(96, args.capacity)]
+    args.graph_batches = args.graph_bs or ([24, 60, 96] if args.sweep else default_graph)
+    if any(not 1 <= bs <= args.capacity for bs in (args.bs or []) + args.graph_batches):
         parser.error("batch size outside requested capacity")
-    args.batches = {e: range(1, 257) if args.sweep else args.bs or [b for b in BATCHES[e] if b <= args.capacity]
-                    for e in models}
+    args.batches = {e: range(1, 257) if args.sweep else
+                    args.bs or [b for b in BATCHES[e] if b <= args.capacity] or [args.capacity] for e in models}
     if args.mode == "golden":
         for e in models:
             for bs in args.batches[e]:

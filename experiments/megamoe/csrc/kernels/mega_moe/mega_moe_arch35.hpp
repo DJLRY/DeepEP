@@ -1222,6 +1222,10 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
 #endif
     QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, TopkWeightsType, TopkWeightsPrefetch>(
         quantJob, commonConfig_, params_, quantProcessConfig_, quantScratch_);
+#if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_EP32_N256)
+    if (g_coreType == AIV && quantScratch_.laneBuffer && HierarchicalDispatchLane(quantJob.jobIndex) < 16U)
+        ++timer_.native[AscendTimerDevice::Sender];
+#endif
 #ifdef DEEPEP_MEGAMOE_ROCE
 #ifdef DEEPEP_EP32_NATIVE
     if constexpr (g_coreType == AIV) {
@@ -1394,6 +1398,10 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
 #ifdef DEEPEP_EP32_NATIVE
     if constexpr (g_coreType == AIV) {
         if (GetSubBlockIdx() == 1U) ForwardPriority(commonConfig_, params_, g_winRankAddr_, blockIdx_);
+#if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_EP32_N256)
+        if (GetSubBlockIdx() == 1U && NativeMain96(params_.tilingData) && ForwardLane(blockIdx_, true) < 16U)
+            ++timer_.native[AscendTimerDevice::Forwarder];
+#endif
     }
     WaitUntilGmFlagEquals(ClosureSlot(params_, PLAN_FLAG_SLOTS), params_.tilingData->hierarchicalSequence);
 #endif
@@ -1595,6 +1603,10 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
             UnpermuteTokens<CombineQuantMode, TopkWeightsType, TopkWeightsPrefetch, GMM1_TILE_M>(
                 tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, unpermuteBufferConfig);
             timer_.End(AscendTimer::AIV_UNPERMUTE);
+#if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_EP32_N256)
+            const auto& masks = tokenUnpermuteScratch_.localMasks;
+            if (NativeMain96(params_.tilingData) && !masks[0] && masks[1]) ++timer_.native[AscendTimerDevice::LocalFirst];
+#endif
         }
 #ifdef DEEPEP_EP32_NATIVE
         // AIV0 observes the paired reader ACK, AIV1 remains the sole QP1 poster and CQ owner.

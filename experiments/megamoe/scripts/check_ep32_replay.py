@@ -110,11 +110,11 @@ class DeviceCase:
         self.y[:bs].fill_(float("nan"))
         return sample
 
-    def forward(self, bs, *, stats=True, target=None, prequantized=False):
+    def forward(self, bs, *, stats=True, target=None, prequantized=False, timer=None):
         fp8_fp4_mega_moe(self.y[:bs], self.routed.l1, self.routed.l2, self.buf if target is None else target,
                          x=None if self.x is None or prequantized else self.x[:bs], activation_clamp=10,
                          shared_l1_weights=self.shared.l1, shared_l2_weights=self.shared.l2,
-                         cumulative_local_expert_recv_stats=self.counts if stats else None)
+                         cumulative_local_expert_recv_stats=self.counts if stats else None, timer=timer)
 
     def expected_counts(self, ids):
         hist = np.bincount(ids[ids >= 0], minlength=self.buf.num_experts)

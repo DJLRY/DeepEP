@@ -45,9 +45,11 @@ def enqueue_batch(call, torch, prefix, alignment, iterations, timer=None, *, met
         call(timer if iteration + 1 == iterations else None)
 
 
-def read_kernel_samples(directory, iterations, *, require_read_sum=False):
+def read_kernel_samples(directory, iterations, *, require_read_sum=False, gate_calibration=None):
     """Read only this rank/case's fresh profiler export; never subtract device clocks."""
     samples = []
+    gates = []
+    number = Decimal if gate_calibration is not None else float
     read_sequence = []
     paths = sorted(Path(directory).rglob("kernel_details*.csv"))
     for path in paths:
@@ -58,16 +60,21 @@ def read_kernel_samples(directory, iterations, *, require_read_sum=False):
                 name = " ".join(row.get(key, "") for key in ("Name", "Type", "Kernel Name"))
                 normalized = name.replace("_", "").lower()
                 is_moe = "megamoe" in normalized
-                if not is_moe and not (require_read_sum and "reducesum" in normalized):
+                gate = gate_calibration is not None and "ep32gate" in normalized
+                if not (gate or is_moe or (require_read_sum and "reducesum" in normalized)):
                     continue
                 try:
-                    start, duration = (float(row[key]) for key in ("Start Time(us)", "Duration(us)"))
-                except (KeyError, ValueError) as error:
+                    start, duration = (number(row[key]) for key in ("Start Time(us)", "Duration(us)"))
+                except (KeyError, ValueError, InvalidOperation) as error:
                     raise ValueError(f"Invalid MegaMoE profiler row {path}:{index + 2}: {row}") from error
                 if not math.isfinite(start) or not math.isfinite(duration) or duration <= 0:
                     raise ValueError(f"Nonfinite/nonpositive MegaMoE timing: {path}:{index + 2}")
+                device = row.get("Device_id") or row.get("Device ID")
+                if gate:
+                    gates.append((start, start + duration, device, row.get("Stream ID")))
+                    continue
                 if require_read_sum:
-                    read_sequence.append((start, start + duration, is_moe, row.get("Device_id")))
+                    read_sequence.append((start, start + duration, is_moe, device))
                 if not is_moe:
                     continue
                 samples.append(
@@ -76,7 +83,7 @@ def read_kernel_samples(directory, iterations, *, require_read_sum=False):
                         duration_us=duration,
                         name=name,
                         stream_id=row.get("Stream ID"),
-                        device_id=row.get("Device_id"),
+                        device_id=device,
                         file=str(path),
                         row=index + 2,
                     )
@@ -90,6 +97,20 @@ def read_kernel_samples(directory, iterations, *, require_read_sum=False):
             f"{directory}: expected {iterations} MegaMoE kernels, found {len(samples)} "
             f"in {len(paths)} kernel_details CSV files; inspect the raw profiler export"
         )
+    if gate_calibration is not None:
+        # Initial gate-only clock calibration precedes the alternating formal pairs.
+        gates.sort(key=lambda g: g[0])
+        if len(gates) != iterations + gate_calibration:
+            raise ValueError(f"{directory}: expected {iterations + gate_calibration} EP32 gates, found {len(gates)}")
+        previous = gates[gate_calibration - 1][1] if gate_calibration else 0
+        for (start, end, device, stream), sample in zip(gates[gate_calibration:], samples):
+            gap = sample["start_us"] - end
+            if (not device or not stream or (device, stream) != (sample["device_id"], sample["stream_id"])
+                    or start < previous or gap < 0):
+                raise ValueError(f"{directory}: misaligned EP32 gate at {sample['row']}")
+            sample["gate_gap_us"] = float(gap)
+            previous = sample["start_us"] + sample["duration_us"]
+            sample.update(start_us=float(sample["start_us"]), duration_us=float(sample["duration_us"]))
     if require_read_sum:
         pairs = sorted(read_sequence)
         if (

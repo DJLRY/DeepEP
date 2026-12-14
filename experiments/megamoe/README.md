@@ -200,10 +200,16 @@ fp8_fp4_mega_moe(y, routed.l1, routed.l2, buf, shared.l1, shared.l2, activation_
 
 主模型 root 预留主草两个原生通信区，草稿可用 `base=root` 建立 view。所有 view 的 eager 调用和图回放须同流串行或用事件排序。捕获前完成权重准备并预热所用的 ID 位宽、权重布局和累计模式。创建 root 前设置 `DEEPEP_EP32_CAPTURE_ON_CALLER=1` 可在调用流捕获，默认沿用运行时流。所有 rank 在相同图外边界执行 `renew_ep32_epoch(root, *live_views)`，每个活跃 view 恰好列一次。调用方须在设备序号耗尽前安排续期，期间禁止并发提交。续期失败后重启作业。
 
-沿用上面的双机 `launch` 数组和 HNS 配置。压缩面板使用 MegaMoE 协议 20，双机需重新编译并安装同一版 wheel。每个作业使用新的输出目录，可传 `--install-root` 核对 Python 模块和扩展的加载路径。以下 `golden` 命令只需在共享目录生成一次 CPU 参考。快速核对时可省略该命令和 `--golden`。`check --sweep` 对 BS1～256 覆盖 int32 稠密路由和 int64 分散掩码，性能档交叉覆盖两种位宽，BS96 额外检查分组边界、图回放和专家换槽。
+沿用上面的双机 `launch` 数组和 HNS 配置。压缩面板使用 MegaMoE 协议 20，双机需重新编译并安装同一版 wheel。每个作业使用新的输出目录，可传 `--install-root` 核对 Python 模块和扩展的加载路径。以下 `golden` 命令只需在共享目录生成一次 CPU 参考。快速核对时可省略该命令和 `--golden`。
+
+`check --sweep` 在容量 256 验证 BS1～256 的 int32 稠密和 int64 分散掩码，重点档交叉验证两种位宽，每 rank 主模型 534 项、草稿 532 项。BS96 额外检查专家行数边界。图回放覆盖换槽、续期及面板从 2 位到 4 位、失效和恢复，扫描默认捕获 BS24、60、96，可用 `--graph-bs` 指定。显式传入 `--bs` 时默认捕获首个档位，可传 `--capacity 24 --bs 24` 测小容量。
+
+单独用 `DEEPEP_MEGAMOE_TIMER=ON` 构建诊断版时，`check` 将实际专家行数和每核汇总的紧凑写回、调度计数记录到 `report.json`，校验每个 33～48 行专家完成 18 个 GMM1 和 20 个 GMM2 tile。正式扫描与性能测量使用关闭 timer 的同版构建。
 
 ```bash
 fp8=experiments/megamoe/scripts/check_native_fp8.py
+"${launch[@]}" "$fp8" check --model main --bs 69 70 72 95 96 97 --graph-bs 24 96 --out "$CASE/main-boundary"
+"${launch[@]}" "$fp8" check --model draft --bs 42 43 60 --graph-bs 24 60 --out "$CASE/draft-boundary"
 python "$fp8" golden --bs 96 --out "$CASE/stair"
 "${launch[@]}" "$fp8" check --bs 96 --golden "$CASE/stair" --out "$CASE/fp8"
 DEEPEP_EP32_CAPTURE_ON_CALLER=1 "${launch[@]}" "$fp8" check --sweep --out "$CASE/caller"

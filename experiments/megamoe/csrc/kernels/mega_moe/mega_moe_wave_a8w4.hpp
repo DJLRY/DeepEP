@@ -254,6 +254,9 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Dispatc
                 range.end.globalTokenIndex - begin.globalTokenIndex <= 52U &&
                 dispatchJob.totalJobs == 28U && NativeMain96(t)) {
                 dispatchJob.totalJobs = 26U;
+#if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_EP32_N256)
+                if (dispatchJob.jobIndex >= 26U) ++timer_.native[AscendTimerDevice::Helper];
+#endif
             }
 #else
             const bool half = (t->bs == 32U || t->bs == 48U || t->bs == 64U || t->bs == 72U) && t->h == 3584U &&
