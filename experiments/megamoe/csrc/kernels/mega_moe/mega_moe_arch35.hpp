@@ -593,9 +593,13 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::SendAndQuantBuffInit()
     uint32_t clearBytes = routeRingAddr - mxTempTensorAddr;
 #ifdef DEEPEP_EP32_NATIVE
     // The six rows borrow 704 B at the front of the unused route ring. Reset and ID buffers stay live.
-    const auto& mask = sendMaskConfig_.bufferConfig;
-    if (NativeMain96(params_.tilingData) && params_.inputScaleGmAddr && xOutTensorSize == 5280U &&
-        NATIVE_LANE_BYTES <= clearBytes + mask.bufferCount * mask.bufferBytes) {
+    // Every AIV must make the same decision about the input barrier, including idle jobs.
+    const auto* t = params_.tilingData;
+    auto fits = [=](const SendMaskBufferConfig& mask) __aicore__ {
+        return NATIVE_LANE_BYTES <= clearBytes + mask.bufferCount * mask.bufferBytes;
+    };
+    if (NativeMain96(t) && params_.inputScaleGmAddr && xOutTensorSize == 5280U &&
+        fits(t->sendMaskConfigForCoreWithExtraExpert) && fits(t->sendMaskConfigForCoreWithoutExtraExpert)) {
         quantScratch_.laneBuffer = mxTempTensorAddr;
         clearBytes = NATIVE_LANE_BYTES;
     }
@@ -1211,7 +1215,11 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
 #ifdef DEEPEP_MEGAMOE_ROCE
     if constexpr (g_coreType == AIV) {
         if (!earlyMetadata && UseHierarchicalRoce(params_.tilingData)) PackOrPostRailMetadata();
-        if (earlyMetadata && params_.tilingData->bf16Decode && aivJob_.totalJobs > 2U) {
+        if (earlyMetadata && params_.tilingData->bf16Decode && aivJob_.totalJobs > 2U
+#ifdef DEEPEP_EP32_NATIVE
+            && !quantScratch_.laneBuffer  // Independent posts require the sender to pack its own rows.
+#endif
+        ) {
             const uint32_t sender = HierarchicalSendJob(), spare = aivJob_.totalJobs - 2U;
             if ((aivJob_.jobIndex == sender || aivJob_.jobIndex == spare) &&
                 TilingByJobContext(commonConfig_.tokenNum, spare, aivJob_.totalJobs, 1U).count == 0U) {
@@ -1229,9 +1237,38 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
 #ifdef DEEPEP_MEGAMOE_ROCE
 #ifdef DEEPEP_EP32_NATIVE
     if constexpr (g_coreType == AIV) {
-        ResetSyncStatus<TopkWeightsPrefetch>(aivJob_, params_, resetBatchElementCount_, resetTensor_);
-        PipeBarrier<PIPE_ALL>();
-        SyncAll<true>();
+        if (quantScratch_.laneBuffer) {
+            // Only senders own rows and reset shards. Their first local epoch increment certifies both.
+            const uint32_t lane = HierarchicalDispatchLane(aivJob_.jobIndex);
+            auto* sync = params_.peermemInfo.rankSyncInWorldPtr;
+            if (lane < 16U) {
+                ResetSyncStatus<TopkWeightsPrefetch>({lane, 16U}, params_, resetBatchElementCount_, resetTensor_);
+                SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID2>();
+            }
+            AdvanceInputEpochLocally(sync, aivJob_);
+            if (lane < 16U) {
+                // Metadata and this lane suffice for sparse notices, payload posts and local priority pushes.
+                WaitHierarchicalLocalSignal(params_, HierarchicalSignal::LocalRailPacked);
+            } else if (aivJob_.jobIndex == HierarchicalPackJob()) {
+                // Local peers may pull any dense row as soon as the route broadcast is visible.
+                const auto* t = params_.tilingData;
+                for (uint32_t job = 1U; job < 32U; job += 2U) {
+                    auto* counter = sync + RANK_SYNC_COUNTER_OFFSET_BYTES + job * RANK_SYNC_COUNTER_SLOT_BYTES;
+                    RoceWaitFlagEquals(reinterpret_cast<__gm__ int32_t*>(counter),
+                                       t->hierarchicalSequence >> t->arena.domainBits, rankId_, nullptr,
+                                       RoceWaitKind::LocalReadiness);
+                }
+                PublishHierarchicalLocalSignal(params_, HierarchicalSignal::MetaReady);
+                SyncFuncStatic<HardEvent::S_MTE2, SYNC_EVENT_ID2>();
+            } else if (GetSubBlockIdx() == 0U || aivJob_.jobIndex == COUNT_JOB) {
+                // Gate all local broadcasters and writers of reset workspace flags.
+                WaitHierarchicalLocalSignal(params_, HierarchicalSignal::MetaReady);
+            }
+        } else {
+            ResetSyncStatus<TopkWeightsPrefetch>(aivJob_, params_, resetBatchElementCount_, resetTensor_);
+            PipeBarrier<PIPE_ALL>();
+            SyncAll<true>();
+        }
     } else {
         // Each AIC owns its signal across graph replays. AIV counters advance twice per launch.
         auto* ready = ClosureSlot(params_, BF16_GMM1_READY_SLOT + blockIdx_);
@@ -1319,7 +1356,11 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
         PrepareSharedExpertInput<ActivationType, QuantScaleOutType, A_ELEMS_PER_BYTE>(
             aivJob_, commonConfig_, params_, quantProcessConfig_, sharedExpertPrepareScratch_);
     }
+#ifdef DEEPEP_EP32_NATIVE
+    if (decodeInputReady_ && !quantScratch_.laneBuffer) {
+#else
     if (decodeInputReady_) {
+#endif
         // Route records carry the first of the two local increments per invocation.
         AdvanceInputEpochLocally(params_.peermemInfo.rankSyncInWorldPtr, aivJob_);
     }
