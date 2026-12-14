@@ -384,7 +384,7 @@ HOST_DEVICE bool NativeMain96(const MegaMoeTilingData* t)
 {
     return t->bs == 96U && t->moeExpertPerRank == 13U && t->topK == 6U && t->h == 5120U &&
            t->hiddenDim == 4608U && t->aicNum == 28U && t->blockAivNum == 56U && t->mGroupsPerWave == 5U &&
-           t->sharedFp8 && t->bf16Decode && UseEarlyClosure(t) && UsePacketizedGatewayCombine(t);
+           t->sharedExpertNum == 1U && t->sharedFp8 && t->bf16Decode && UseEarlyClosure(t) && UsePacketizedGatewayCombine(t);
 }
 #else
 constexpr uint32_t GATEWAY_DATA_BYTES = RAIL_PACKET_DATA_WORDS * sizeof(uint32_t);

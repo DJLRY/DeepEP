@@ -50,6 +50,9 @@ struct QuantProcessScratch {
     LocalTensor<ActivationType> xOutTensor0;
     LocalTensor<ActivationType> xOutTensor1;
     LocalTensor<uint16_t> mxTempTensor;
+#ifdef DEEPEP_EP32_NATIVE
+    uint32_t laneBuffer = 0;
+#endif
 };
 
 template <typename TopkWeightsType, typename ActivationType, bool TopkWeightsPrefetch>
@@ -164,6 +167,31 @@ __aicore__ inline void PackFp8LocalTokens(const WorkRange& range, uint32_t hidde
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
 }
 
+#ifdef DEEPEP_EP32_NATIVE
+__aicore__ inline void PackSenderLane(const Params& params, uint32_t lane, uint32_t address)
+{
+    if (lane >= HIERARCHICAL_DISPATCH_QPS) return;
+    LocalTensor<uint8_t> rows(TPosition::VECCALC, address, NATIVE_LANE_BYTES);
+    GlobalTensor<uint8_t> x, scale, dense, packets;
+    x.SetGlobalBuffer(params.aGmAddr + lane * 5120U);
+    scale.SetGlobalBuffer(params.inputScaleGmAddr + lane * 160U);
+    dense.SetGlobalBuffer(params.peermemInfo.quantTokenScalePtr + lane * 5280U);
+    packets.SetGlobalBuffer(params.peermemInfo.dispatchPacketPtr + lane * NATIVE_ROW);
+    // Strides are gaps in 32 B blocks. Each sender owns tokens lane + 16*i.
+    constexpr uint16_t row = NATIVE_ROW / 32U, data = 5120U / 32U, sf = 160U / 32U;
+    DataCopy(rows, x, DataCopyParams{6U, data, 15U * data, row - data});
+    DataCopy(rows[5120U], scale, DataCopyParams{6U, sf, 15U * sf, row - sf});
+    SyncFuncStatic<HardEvent::MTE2_MTE3, SYNC_EVENT_ID5>();
+    DataCopy(dense, rows, DataCopyParams{6U, data + sf, row - data - sf, 15U * (data + sf)});
+    SyncFuncStatic<HardEvent::MTE3_V, SYNC_EVENT_ID5>();
+    asc_vf_call<PackSixRowsVF>(reinterpret_cast<__ubuf__ uint32_t*>(rows.GetPhyAddr()),
+                                params.tilingData->hierarchicalSequence);
+    SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID5>();
+    DataCopy(packets, rows, DataCopyParams{6U, row, 0U, 15U * row});
+    SyncFuncStatic<HardEvent::MTE3_MTE2, SYNC_EVENT_ID5>();
+}
+#endif
+
 template <int32_t QuantMode, typename QuantOutType, typename ActivationType, typename TopkWeightsType,
           bool TopkWeightsPrefetch>
 __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeStageCommonConfig& common,
@@ -173,6 +201,12 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
     if constexpr (g_coreType == AIC) {
         return;
     }
+#ifdef DEEPEP_EP32_NATIVE
+    if (scratch.laneBuffer) {
+        PackSenderLane(params, HierarchicalDispatchLane(job.jobIndex), scratch.laneBuffer);
+        return;
+    }
+#endif
     WorkRange tokenRange = TilingByJobContext(common.tokenNum, job.jobIndex, job.totalJobs, 1U);
     if (tokenRange.count == 0U) {
         return;

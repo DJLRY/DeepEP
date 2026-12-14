@@ -62,9 +62,25 @@ __aicore__ inline void PushRow(const Params& p, GM_ADDR* peers, LocalTensor<uint
     }
 }
 
-__aicore__ inline void ForwardPriority(const MoeStageCommonConfig& c, const Params& p, GM_ADDR* peers, uint32_t lane)
+// Only the forwarder changes. Sender QPs and the per-stripe permutation stay with the source.
+__aicore__ inline uint32_t ForwardLane(uint32_t group, bool main96)
 {
-    if (lane >= c.tokenNum) return;
+    if (group == 20U) return 16U;
+    if (group < 16U) {
+        if (!main96) return group < 5U ? group : 16U;
+        // First five owners are (8 + 5*i) mod 16, their lanes are (14 + 5*i) mod 16.
+        const uint32_t order = ((group - 8U) * 13U) & 15U;
+        return order < 5U ? (group + 6U) & 15U : 16U;
+    }
+    const uint32_t order = group < 20U ? group - 11U : group - 12U;
+    return main96 ? (14U + 5U * order) & 15U : order;
+}
+
+__aicore__ inline void ForwardPriority(const MoeStageCommonConfig& c, const Params& p, GM_ADDR* peers, uint32_t group)
+{
+    const bool main96 = NativeMain96(p.tilingData);
+    const uint32_t lane = ForwardLane(group, main96);
+    if (lane >= 16U || lane >= c.tokenNum) return;
     const auto& mem = p.peermemInfo;
     const uint32_t source = HierarchicalGateway(c.rankId), seq = p.tilingData->hierarchicalSequence;
     auto* end = mem.railTopkIdsRecvPtr + source / 16U * CalcRailTopkIdsSlotBytes(p.tilingData) +
@@ -77,7 +93,7 @@ __aicore__ inline void ForwardPriority(const MoeStageCommonConfig& c, const Para
     DataCopy(tails, src, 32U);
     SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID2>();
     const uint32_t count = (c.tokenNum - lane + 15U) / 16U;
-    const uint32_t rotation = NativeMain96(p.tilingData) ? 6U : 0U;
+    const uint32_t rotation = main96 ? 6U : 0U;
     uint32_t pending = tails.GetValue(lane) & ((1U << count) - 1U), issued = 0;
     RoceWaitState wait;
     while (pending) {

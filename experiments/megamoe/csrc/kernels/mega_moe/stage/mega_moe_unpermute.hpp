@@ -341,12 +341,13 @@ __aicore__ inline void ProcessTokenUnpermuteBatch(
         SetFlag<HardEvent::V_MTE2>(static_cast<TEventID>(bufferIdx));
     }
 #ifdef DEEPEP_EP32_NATIVE
-    for (uint32_t local = 0; local < 2U; ++local)
+    const bool localFirst = batchTokenCount == 2 && NativeMain96(params.tilingData);
+    for (uint32_t pass = 0; pass < 2U; ++pass)
 #endif
     for (int32_t localIdx = 0; localIdx < batchTokenCount; ++localIdx) {
         int32_t tokenIdx = jobOffset + batchTokenOffset + localIdx;
 #ifdef DEEPEP_EP32_NATIVE
-        if ((scratch.localMasks[tokenIdx - scratch.firstOutput] != 0U) != (local != 0U)) continue;
+        if ((scratch.localMasks[tokenIdx - scratch.firstOutput] != 0U) != (pass == 0U ? localFirst : !localFirst)) continue;
 #endif
 #ifdef DEEPEP_MEGAMOE_ROCE
         if (UseHierarchicalCombineReduction(params.tilingData)) {
@@ -513,8 +514,14 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
     for (int32_t batchTokenOffset = 0; batchTokenOffset < jobLen; batchTokenOffset += bufferConfig.tokensPerBatch) {
         int32_t batchTokenCount = batchTokenOffset + bufferConfig.tokensPerBatch > jobLen ? jobLen - batchTokenOffset
                                                                                           : bufferConfig.tokensPerBatch;
+        int32_t offset = batchTokenOffset;
+#ifdef DEEPEP_EP32_NATIVE
+        // A one-row weight buffer splits the pair. Swap the entire request, including its weight offset.
+        if (jobLen == 2 && batchTokenCount == 1 && !scratch.localMasks[0] && scratch.localMasks[1] &&
+            NativeMain96(params.tilingData)) offset = 1 - offset;
+#endif
         ProcessTokenUnpermuteBatch<CombineMode, TopkWeightsType, TopkWeightsPrefetch, Gmm1TileM>(
-            context, common, params, scratch, bufferConfig, expandedX, output, jobOffset, batchTokenOffset,
+            context, common, params, scratch, bufferConfig, expandedX, output, jobOffset, offset,
             batchTokenCount, outputBufferEvent);
     }
     WaitFlag<HardEvent::MTE3_V>(outputBufferEvent);

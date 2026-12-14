@@ -245,6 +245,17 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Dispatc
         if (UseHierarchicalRoce(params_.tilingData)) {
             this->ProgressGatewayHint();
             const auto* t = params_.tilingData;
+#ifdef DEEPEP_EP32_NATIVE
+            // Leave G26/G27 free to publish gateway notices. Rotate rows only within G00..G25.
+            const auto& begin = range.begin;
+            if (waveId == 0U && begin.expertIdx >= 1U && begin.expertIdx <= 4U &&
+                begin.tokenIndexInExpert == 0U && range.end.expertIdx == begin.expertIdx + 1U &&
+                range.end.tokenIndexInExpert == 0U && endGroups == waveMGroupCount + 1U &&
+                range.end.globalTokenIndex - begin.globalTokenIndex <= 52U &&
+                dispatchJob.totalJobs == 28U && NativeMain96(t)) {
+                dispatchJob.totalJobs = 26U;
+            }
+#else
             const bool half = (t->bs == 32U || t->bs == 48U || t->bs == 64U || t->bs == 72U) && t->h == 3584U &&
                               t->hiddenDim == 2560U && t->moeExpertPerRank == 12U && t->topK == 8U &&
                               t->sharedExpertNum == 0U && t->epWorldSize == 32U &&
@@ -253,6 +264,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Dispatc
             dispatchJob.jobIndex =
                 GetDispatchSubsetJobIndex(dispatchJob.jobIndex, dispatchJob.totalJobs, workers, range.begin.expertIdx);
             dispatchJob.totalJobs = workers;
+#endif
         }
 #ifdef DEEPEP_EP32_NATIVE
         if (waveId != 0U || range.begin.expertIdx >= 5U)

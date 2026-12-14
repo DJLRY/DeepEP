@@ -453,14 +453,16 @@ public:
                 WaitFlag<HardEvent::MTE2_MTE1>(slot);
                 const bool last = step + 1U == Steps;
                 if (last && credit) direct = ReadGmByPassDCache(credit) == sequence;
+                // Alternate A across K steps, including tile boundaries. B0's credit orders
+                // both reads of this A bank two steps ago on the same matrix pipe.
+                auto l0a = tla::MakeTensor(l0ATensorList[slot & 1U], layoutL0A, Arch::PositionL0A{});
                 for (uint32_t part = 0; part < 2U; ++part) {
-                    auto l0a = tla::MakeTensor(l0ATensorList[part], layoutL0A, Arch::PositionL0A{});
                     auto l0b = tla::MakeTensor(l0BTensorList[part], layoutL0B, Arch::PositionL0B{});
                     auto acc = tla::MakeTensor(l0CTensorList[l0CListId][part * 48U * 128U], layoutC, Arch::PositionL0C{});
                     auto b = GetTile(lb, tla::MakeCoord(0, part * 128U), tla::MakeShape(256U, 128U));
                     auto scaleB = GetTile(sb, tla::MakeCoord((sub & 1U) * 8U, part * 128U), tla::MakeShape(8U, 128U));
                     WaitFlag<HardEvent::M_MTE1>(part);
-                    copyL1ToL0A(l0a, tileA, scaleA);
+                    if (part == 0U) copyL1ToL0A(l0a, tileA, scaleA);
                     copyL1ToL0B(l0b, b, scaleB);
                     SetFlag<HardEvent::MTE1_M>(part);
                     WaitFlag<HardEvent::MTE1_M>(part);
