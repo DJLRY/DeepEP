@@ -377,12 +377,37 @@ public:
         Deactivate();
     }
 
+#ifdef DEEPEP_MEGAMOE_ROCE
+    template <class Copy, class Acc>
+    CATLASS_DEVICE void StoreRoutedUb(Copy& copy, Acc& acc, uint32_t stride, uint32_t column)
+    {
+        AscendC::FixpipeParamsC310<AscendC::CO2Layout::ROW_MAJOR> fix{};
+        fix.mSize = tla::get<0>(acc.originShape());
+        fix.nSize = tla::get<1>(acc.originShape());
+        fix.dstStride = stride;
+        fix.srcStride = tla::get<1, 1>(acc.stride()) / tla::get<0, 0>(acc.stride());
+        fix.unitFlag = ENABLE_UNIT_FLAG ? 3U : 0U;
+        fix.dualDstCtl = 0U;
+        fix.subBlockId = 1U;
+        fix.reluEn = Copy::reluEn;
+        fix.quantPre = Copy::quantPre;
+        fix.deqScalar = static_cast<uint64_t>(*reinterpret_cast<int32_t*>(&copy.params.scale));
+        AscendC::LocalTensor<ElementC> dst(AscendC::TPosition::VECCALC, MegaMoeImpl::ROUTED_UB_BASE, fix.mSize * stride);
+        AscendC::Fixpipe<ElementC, ElementAccumulator, ROUTED_ROW_MAJOR_UB>(dst[column], acc.data(), fix);
+    }
+#endif
+
 #ifdef DEEPEP_EP32_N256
     // L1 A uses events 0..5, A scales 6..7. B and B scales have separate mode-4 credits.
-    template <uint32_t Steps, class TensorA, class ScaleA>
-    CATLASS_DEVICE void CompactMmad(TensorA& a, const ScaleA& scales, uint32_t m)
+    template <uint32_t Steps, class TensorA, class ScaleA, class TensorC>
+    CATLASS_DEVICE bool CompactMmad(TensorA& a, const ScaleA& scales, uint32_t m, TensorC& output,
+                                    __gm__ int32_t* credit, int32_t sequence)
     {
         using namespace AscendC;
+        static_assert(ENABLE_UNIT_FLAG && L0C_STAGES == 1);
+        typename TileCopy::template CopyL0CToDst<TensorC> store;
+        store.params.scale = 64;
+        bool direct = false;
         typename TileCopy::template CopyGmToL1A<TensorA> loadA;
         typename TileCopy::template CopyGmToL1MxScaleA<ScaleA> loadScale;
         constexpr uint32_t window = Steps == 20 ? 10U : 9U;
@@ -426,6 +451,8 @@ public:
                 auto scaleA = GetTile(sa, tla::MakeCoord(0, j * 8U), tla::MakeShape(m, 8U));
                 CrossCoreWaitFlag<4, PIPE_MTE1>(CompactL1::ready + slot);
                 WaitFlag<HardEvent::MTE2_MTE1>(slot);
+                const bool last = step + 1U == Steps;
+                if (last && credit) direct = ReadGmByPassDCache(credit) == sequence;
                 for (uint32_t part = 0; part < 2U; ++part) {
                     auto l0a = tla::MakeTensor(l0ATensorList[part], layoutL0A, Arch::PositionL0A{});
                     auto l0b = tla::MakeTensor(l0BTensorList[part], layoutL0B, Arch::PositionL0B{});
@@ -437,8 +464,13 @@ public:
                     copyL1ToL0B(l0b, b, scaleB);
                     SetFlag<HardEvent::MTE1_M>(part);
                     WaitFlag<HardEvent::MTE1_M>(part);
-                    tileMmad(acc, l0a, l0b, m, 128U, 256U, step == 0U, step + 1U == Steps && part ? 3 : 2);
+                    tileMmad(acc, l0a, l0b, m, 128U, 256U, step == 0U, last ? 3 : 2);
                     SetFlag<HardEvent::M_MTE1>(part);
+                    // Each N128 accumulator owns a unit flag and a matching FIX. Both share one UB credit.
+                    if (last) {
+                        if (direct) StoreRoutedUb(store, acc, 256U, part * 128U);
+                        else store(GetTile(output, tla::MakeCoord(0, part * 128U), tla::MakeShape(m, 128U)), acc, 3);
+                    }
                 }
                 SetFlag<HardEvent::MTE1_MTE2>(slot);
                 CrossCoreSetFlag<4, PIPE_MTE1>(CompactL1::free + slot);
@@ -452,6 +484,8 @@ public:
             l1MxScaleAListId ^= 1U;
             first += length;
         }
+        if (direct) CrossCoreSetFlag<4, PIPE_FIX>(16U + MegaMoeImpl::ROUTED_FIX_READY);
+        return direct;
     }
 #endif
 
@@ -497,6 +531,12 @@ public:
         }
         uint32_t nL1Actual = nBlockActual;
 
+#ifdef DEEPEP_EP32_N256
+        if (compact) {
+            if (kBlockActual == 5120U) return CompactMmad<20>(tensorA, tensorMxScaleA, mL1Actual, tensorC, credit, sequence);
+            return CompactMmad<9>(tensorA, tensorMxScaleA, mL1Actual, tensorC, credit, sequence);
+        }
+#endif
         auto layoutInL0C = tla::MakeLayoutL0C(mL1Actual, nL1Actual);
         auto tensorL0C = tla::MakeTensor(l0CTensorList[l0CListId], layoutInL0C, Arch::PositionL0C{});
         auto tensorL0Bias = tla::MakeTensor(l0BiasTensor, L0BIAS_LAYOUT, Arch::PositionBias{});
@@ -514,12 +554,6 @@ public:
         }
 #endif
         const uint32_t kL1Loop = CeilDiv(kBlockActual, kb);
-#ifdef DEEPEP_EP32_N256
-        if (compact) {
-            if (kBlockActual == 5120U) CompactMmad<20>(tensorA, tensorMxScaleA, mL1Actual);
-            else CompactMmad<9>(tensorA, tensorMxScaleA, mL1Actual);
-        } else
-#endif
         for (uint32_t kL1Idx = 0; kL1Idx < kL1Loop; ++kL1Idx) {
             const uint32_t kOffset = kL1Idx * kb;
 #ifdef DEEPEP_EP32_NATIVE
@@ -707,20 +741,7 @@ public:
         // AIV1 may have released its slot while this projection was computing.
         toAiv1 = credit && AscendC::ReadGmByPassDCache(credit) == sequence;
         if (toAiv1) {
-            // Store the packed [gate128, up128] rows with the same scaled BF16 conversion as GM.
-            AscendC::FixpipeParamsC310<AscendC::CO2Layout::ROW_MAJOR> fix{};
-            fix.mSize = mL1Actual;
-            fix.nSize = fix.dstStride = nL1Actual;
-            fix.srcStride = tla::get<1, 1>(tensorL0C.stride()) / tla::get<0, 0>(tensorL0C.stride());
-            fix.unitFlag = unitFlag;
-            fix.dualDstCtl = 0U;
-            fix.subBlockId = 1U;
-            fix.reluEn = CopyL0CToDst::reluEn;
-            fix.quantPre = CopyL0CToDst::quantPre;
-            fix.deqScalar = static_cast<uint64_t>(*reinterpret_cast<int32_t*>(&copyL0CToDst.params.scale));
-            AscendC::LocalTensor<ElementC> dst(AscendC::TPosition::VECCALC, MegaMoeImpl::ROUTED_UB_BASE,
-                                               mL1Actual * nL1Actual);
-            AscendC::Fixpipe<ElementC, ElementAccumulator, ROUTED_ROW_MAJOR_UB>(dst, l0CTensorList[l0CListId], fix);
+            StoreRoutedUb(copyL0CToDst, tensorL0C, nL1Actual, 0U);
             AscendC::CrossCoreSetFlag<4, PIPE_FIX>(16U + MegaMoeImpl::ROUTED_FIX_READY);
         } else
 #endif

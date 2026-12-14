@@ -369,7 +369,7 @@ std::string launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream,
     // DeepJIT passes the tiling by value. Keep the EP32 ABI out of the ordinary MTE translation unit.
     if (experts) {
         std::string name = experts == 4 ? "mega_moe_ep32_fp8_dspark" : "mega_moe_ep32_fp8_bs96";
-        std::string prefix = "#define DEEPEP_EP32_NATIVE 3\n";
+        std::string prefix = "#define DEEPEP_EP32_NATIVE 4\n";
         if (tiled) {
             name += "_n256";
             prefix += "#define DEEPEP_EP32_N256 1\n";
