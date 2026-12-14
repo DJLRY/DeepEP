@@ -1479,8 +1479,12 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
                 CloseHost(params_, rankId_, false, hostClosure_);
 #endif
             }
+#ifdef DEEPEP_EP32_NATIVE
+            const uint32_t producerCoordinator = NativeMain96(params_.tilingData) ? 54U : 32U;
+#else
             const uint32_t producerCoordinator =
                 params_.tilingData->aicNum > 16U ? 32U : (UseAiv0CombineOwners(params_.tilingData) ? 3U : 0U);
+#endif
             if (aivJob_.jobIndex == producerCoordinator) CloseHost(params_, rankId_, true, hostClosure_);
         }
         if (IsHierarchicalCombineOwner(params_.tilingData, aivJob_.jobIndex)) {

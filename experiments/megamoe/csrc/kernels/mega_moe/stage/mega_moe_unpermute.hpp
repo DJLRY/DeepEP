@@ -449,6 +449,13 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
     const uint32_t id = context.job.jobIndex, jobs = context.job.totalJobs;
     const uint32_t per = common.tokenNum / jobs, extra = common.tokenNum % jobs;
     WorkRange tokenRange{id * per + (id < extra ? id : extra), per + (id < extra)};
+    if (NativeMain96(params.tilingData)) {
+        const uint32_t group = id / 2U;
+        // G27/AIV0 coordinates producers. The busiest return owners get one output each.
+        if (!(id & 1U)) tokenRange = {id, group == 27U ? 0U : 2U};
+        else if (group >= 14U) tokenRange = {54U + 2U * (group - 14U), 2U};
+        else tokenRange = {82U + group, 1U};
+    }
 #else
     WorkRange tokenRange = TilingByJobContext(common.tokenNum, context.job.jobIndex, context.job.totalJobs, 1U);
 #endif

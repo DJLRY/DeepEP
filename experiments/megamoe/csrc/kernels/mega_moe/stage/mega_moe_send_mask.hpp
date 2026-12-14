@@ -368,7 +368,7 @@ __aicore__ inline void LoadRailTopkIdsBatch(const SendMaskConfig& config, SendMa
 #ifdef DEEPEP_EP32_NATIVE
 // One vector lane per sender. A 16-token stripe crosses at most one packet boundary.
 __simd_vf__ inline void RailHintsVF(__ubuf__ uint32_t* packets, uint32_t words, uint32_t rows,
-                                    uint32_t topK, uint32_t experts, uint32_t first)
+                                    uint32_t topK, uint32_t experts, uint32_t first, bool dual)
 {
     using namespace AscendC::Reg;
     auto all = CreateMask<uint32_t, MaskPattern::ALL>();
@@ -382,7 +382,14 @@ __simd_vf__ inline void RailHintsVF(__ubuf__ uint32_t* packets, uint32_t words, 
         uint32_t n = rows - base < 16U ? rows - base : 16U;
         auto active = UpdateMask<uint32_t>(n);
         RegTensor<uint32_t> offsets, hit, bit;
-        Muls(offsets, reinterpret_cast<RegTensor<uint32_t>&>(lanes), topK, active);
+        // Aggregate by forwarding owner, keeping the original SQ lane in the row index.
+        if (dual) {
+            RegTensor<uint32_t> low;
+            Duplicate(low, 15U, all);
+            Adds(offsets, reinterpret_cast<RegTensor<uint32_t>&>(lanes), 0U - 6U * (base / 16U), active);
+            And(offsets, offsets, low, active);
+            Muls(offsets, offsets, topK, active);
+        } else Muls(offsets, reinterpret_cast<RegTensor<uint32_t>&>(lanes), topK, active);
         Adds(offsets, offsets, base * topK, active);
         Duplicate(hit, 0U, all);
         Duplicate(bit, 1U << (base / 16U), all);
@@ -400,6 +407,11 @@ __simd_vf__ inline void RailHintsVF(__ubuf__ uint32_t* packets, uint32_t words, 
             else And(value, value, draftMask, active);
             Compares<uint32_t, AscendC::CMPMODE::LT>(selected, value, experts == 13U ? 16U : 1U, active);
             Select(hit, bit, hit, selected);
+            if (dual) {
+                Adds(value, value, 0U - 0xc4ec4ec5U, active);
+                Compares<uint32_t, AscendC::CMPMODE::LT>(selected, value, 16U, active);
+                Select(hit, bit, hit, selected);
+            }
         }
         Add(hints, hints, hit, all);
     }
@@ -447,7 +459,7 @@ __aicore__ inline void PackBf16DecodeRailMetadata(const MoeStageCommonConfig& co
     PipeBarrier<PIPE_V>();
     asc_vf_call<RailHintsVF>(reinterpret_cast<__ubuf__ uint32_t*>(packets.GetPhyAddr()), bytes / 4U,
                              common.tokenNum, common.topK, common.moeExpertPerRank,
-                             (1U - common.rankId / 16U) * 16U * common.moeExpertPerRank);
+                             (1U - common.rankId / 16U) * 16U * common.moeExpertPerRank, NativeMain96(params.tilingData));
     SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID2>();
     SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID2>();
 #endif

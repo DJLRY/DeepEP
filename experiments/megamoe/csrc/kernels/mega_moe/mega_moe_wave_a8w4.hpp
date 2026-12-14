@@ -137,6 +137,19 @@ private:
     }
 #endif
 
+#ifdef DEEPEP_EP32_NATIVE
+    __aicore__ inline uint32_t MainReverseStart(uint32_t cursor, uint32_t groups, uint32_t first,
+                                               uint32_t end, bool regular) const
+    {
+        // AIC and AIV0 advance the same rolling cursor, even on a core without a tile.
+        if (regular) {
+            if (first == 0U && end == 5U && groups == 5U && cursor == 6U) return 2U;
+            if (first == 5U && end == 11U && groups == 6U && cursor == 2U) return 0U;
+            if (first == 11U && end == 13U && groups == 2U && cursor == 10U) return 8U;
+        }
+        return ReverseWaveStart(cursor, groups, 20U, 28U);
+    }
+#endif
     __aicore__ inline void RunGmm1ActivationForExpert(ExpertLoopState& state, GMMAddrInfo& gmmAddrInfo,
                                                       uint32_t& startBlockIdx, int32_t& gmm1TileReadySequence,
                                                       uint32_t tokenStartIndexInExpert, uint32_t sliceTokenCount,
@@ -364,6 +377,10 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunRead
     addr.timer = timer_.Enabled() ? &timer_ : nullptr;
     auto consumed = RoutedConsumed();
     const bool direct = consumed && AscendC::ReadGmByPassDCache(addr.gmmToEpilogueFlag + 1) == readySequence + 1;
+#ifdef DEEPEP_EP32_NATIVE
+    if (!direct || rows > ROUTED_UB_MAX_ROWS || !NativeMain96(params_.tilingData))
+#endif
+        combinePipeline_.Drain();
     timer_.SetWave(static_cast<int64_t>(cursor.wave));
     timer_.SetSlice(begin.expertIdx, begin.tokenIndexInExpert, rows);
     RunReadyGmm1ActivationTileA8W4<QuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType, QuantScaleOutType,
@@ -470,6 +487,19 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
     // (sliceGlobalRowStart + cursor.wave) mod 核数；同 wave 跨专家的 slice 使用同一偏移。
     // 空任务判断必须使用轮换后的 owner，否则小 batch/尾片可能被错误跳过而漏发。
     WorkRange owned = GetWaveCombineOwnedRange(combineJob, rows, begin.globalTokenIndex);
+#ifdef DEEPEP_MEGAMOE_ROCE
+    int32_t step = 1;
+#ifdef DEEPEP_EP32_NATIVE
+    if (NativeMain96(params_.tilingData) && rows > 28U && rows <= 56U) {
+        // Small-batch dispatch stores rows in ascending source rank. Start at the remote end.
+        const uint32_t first = begin.expertIdx >= 9U ? 10U : (begin.globalTokenIndex + cursor.wave) % 28U;
+        const uint32_t logical = (waveCombineJob_.jobIndex + 28U - first) % 28U;
+        const bool reverse = commonConfig_.rankId < 16U;
+        owned = {reverse ? rows - 1U - logical : logical, 1U + (logical + 28U < rows)};
+        step = reverse ? -28 : 28;
+    }
+#endif
+#endif
     if (owned.count == 0U) {
         return true;
     }
@@ -495,7 +525,7 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
 #ifdef DEEPEP_MEGAMOE_ROCE
     // QP8 retains the row ring across experts; MTE-only calls remain synchronous.
     if (combinePipeline_.Enabled(params_)) {
-        combinePipeline_.IssueSlice(commonConfig_, params_, state, begin.tokenIndexInExpert, owned);
+        combinePipeline_.IssueSlice(commonConfig_, params_, state, begin.tokenIndexInExpert, owned, step);
 #ifdef DEEPEP_EP32_NATIVE
         if (activationDone && commonConfig_.moeExpertPerRank == 13U &&
             (begin.expertIdx == 10U || begin.expertIdx == 11U))
@@ -551,7 +581,6 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     while (hasActivation || hasCombine || !shared.done || dispatch.expertIdx < commonConfig_.moeExpertPerRank) {
 #ifdef DEEPEP_MEGAMOE_ROCE
         if (hasActivation && IsActivationReady(activation, readySequence)) {
-            combinePipeline_.Drain();
             RunReadyActivation(activation, readySequence);
 #else
         if (hasActivation && TryRunReadyActivation(activation, readySequence)) {
@@ -630,6 +659,12 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         while (AscendC::GetSystemCycle() - start < GM_FLAG_POLL_BACKOFF_CYCLES) {
         }
     }
+#ifdef DEEPEP_EP32_NATIVE
+    auto& progress = this->hierarchicalCombine_;
+    if (NativeMain96(params_.tilingData) && progress.initialized && progress.sentRows < progress.expectedRows)
+        TryProgressHierarchicalReducedCombine(commonConfig_, params_, progress, waveCombineJob_.jobIndex,
+                                              HierarchicalRoceScratch(params_), 2U, 4U);
+#endif
 #ifdef DEEPEP_MEGAMOE_ROCE
     combinePipeline_.Drain();
 #endif
@@ -794,6 +829,9 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         uint32_t currentWaveMGroupCount = 0U;
         uint32_t waveLastActiveExpertIdx = commonConfig_.moeExpertPerRank;
         bool currentWaveNeedsGmm1 = true;
+#ifdef DEEPEP_EP32_NATIVE
+        bool regular = waveBeginPosition.tokenIndexInExpert == 0U;
+#endif
 
         uint32_t nextDispatchWaveMGroupCount = 0U;
         bool nextWaveNeedsDispatch = false;
@@ -833,6 +871,9 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
                 uint32_t sliceTokenCount = AdvanceExpertTokenPositionInWave<GMM1_TILE_M>(
                     expertTokenCount, mGroupsPerWave_, currentWaveMGroupCount, gmm1Position);
 #endif
+#ifdef DEEPEP_EP32_NATIVE
+                regular = regular && expertTokenCount > 0U && expertTokenCount <= GMM1_TILE_M;
+#endif
                 if (sliceTokenCount != 0U) {
                     waveLastActiveExpertIdx = gmm1State.expertIdx;
                     timer_.SetWave(static_cast<int64_t>(gmm1Count));
@@ -865,6 +906,12 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
             // 当前 Wave 完成后立即消费，使其 GMM2/Combine 与下一 Wave 的输入预取重叠。
             timer_.SetWave(static_cast<int64_t>(gmm2Count));
 #ifdef DEEPEP_MEGAMOE_ROCE
+#ifdef DEEPEP_EP32_NATIVE
+            if (NativeMain96(params_.tilingData)) {
+                gmm2StartBlockIdx = MainReverseStart(gmm1StartBlockIdx, currentWaveMGroupCount,
+                                                     waveBeginPosition.expertIdx, waveEndPosition.expertIdx, regular);
+            } else
+#endif
             if (params_.tilingData->bf16Decode && mGroupsPerWave_ == 5U && gmm2Count > 0U) {
                 const uint32_t columns = Ops::Base::CeilDiv(commonConfig_.tokenHiddenDim, static_cast<uint32_t>(L1_TILE_N));
                 const uint32_t cores = gmmExecutionConfig_.blockJob.totalJobs;

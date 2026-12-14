@@ -75,13 +75,14 @@ __aicore__ inline void ForwardPriority(const MoeStageCommonConfig& c, const Para
     DataCopy(tails, src, 32U);
     SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID2>();
     const uint32_t count = (c.tokenNum - lane + 15U) / 16U;
+    const uint32_t rotation = NativeMain96(p.tilingData) ? 6U : 0U;
     uint32_t pending = tails.GetValue(lane) & ((1U << count) - 1U), issued = 0;
     RoceWaitState wait;
     while (pending) {
         SyncFuncStatic<HardEvent::S_MTE2, SYNC_EVENT_ID2>();
         for (uint32_t i = 0; i < count; ++i) {
             if (!(pending & (1U << i))) continue;
-            const uint32_t t = i * 16U + lane;
+            const uint32_t t = i * 16U + ((lane - rotation * i) & 15U);
             src.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(mem.relayPayloadPtr + (t + 1U) * NATIVE_ROW - 32U));
             DataCopy(tails[i * 8U], src, 8U);
         }
@@ -95,7 +96,8 @@ __aicore__ inline void ForwardPriority(const MoeStageCommonConfig& c, const Para
             const auto event = static_cast<TEventID>(3U + slot);
             if (issued >= 3U) WaitFlag<HardEvent::MTE3_MTE2>(event);
             LocalTensor<uint8_t> row(TPosition::VECCALC, 512U + slot * NATIVE_ROW, NATIVE_ROW);
-            PushRow(p, peers, row, c.rankId, source, i * 16U + lane, targets);
+            const uint32_t t = i * 16U + ((lane - rotation * i) & 15U);
+            PushRow(p, peers, row, c.rankId, source, t, targets);
             SetFlag<HardEvent::MTE3_MTE2>(event);
             ++issued;
         }
@@ -113,6 +115,7 @@ __aicore__ inline void SendNativeLane(const MoeStageCommonConfig& c, const Param
     const auto& mem = p.peermemInfo;
     const uint32_t host = c.rankId / 16U, paired = HierarchicalGateway(c.rankId);
     const uint32_t count = (c.tokenNum - lane + 15U) / 16U, last = count - 1U;
+    const uint32_t pushed = NativeMain96(p.tilingData) ? 2U : 1U;
     uint32_t local[16], need = 0, priority = 0;
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t t = lane + 16U * i;
@@ -122,7 +125,7 @@ __aicore__ inline void SendNativeLane(const MoeStageCommonConfig& c, const Param
             if (id >= 32U * c.moeExpertPerRank) continue;
             const uint32_t dst = id / c.moeExpertPerRank;
             if (dst / 16U != host) need |= 1U << i;
-            if (id % c.moeExpertPerRank == 0U) targets |= 1U << dst;
+            if (id % c.moeExpertPerRank < pushed) targets |= 1U << dst;
         }
         local[i] = ((targets & ~(1U << c.rankId)) >> (host * 16U)) & 65535U;
         const uint32_t remote = (targets >> ((1U - host) * 16U)) & 65535U;

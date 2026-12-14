@@ -662,7 +662,7 @@ __aicore__ inline int32_t DispatchRankTokens(const TokenDispatchConfig& context,
     const int32_t rowCount = segmentMatchOrdinalEnd - segmentMatchOrdinalBegin;
 #ifdef DEEPEP_MEGAMOE_ROCE
 #ifdef DEEPEP_EP32_NATIVE
-    if (localExpertId == 0U) progress.pushRank = common.rankId;
+    if (localExpertId == 0U || (localExpertId == 1U && NativeMain96(params.tilingData))) progress.pushRank = common.rankId;
     const bool pull = progress.pushRank == 32U;
 #else
     constexpr bool pull = true;
