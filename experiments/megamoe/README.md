@@ -190,7 +190,7 @@ EP32 的 timer 使用上游 MTE 格式，包含 kernel 总耗时、各阶段和�
 
 同一双机配置下，28 AIC / 56 AIV、H5120、I2304、一个 E4M3 共享专家、路由 FP4、后加权时，预量化输入自动使用原生路径。支持主模型 E416/K6 和草稿 E128/K3，实际每卡 B 从 1 到当前 view 的容量，上限为 256。输入、scale 和路由写入 buffer，调用时省略 BF16 参数 `x`。屏蔽槽的权重不参与计算和计数。全部屏蔽时仍计算共享专家。对齐到 32 B 的连续 int32 累计计数直接在设备导出时更新。
 
-默认权重仍可用。`fused_only=True` 只保留交织 W1，适用于无需 planar 布局的部署。显式选择 `use_routed_n256=True` 会为每个路由专家准备一份 N256 分块权重及固定大小的压缩 scale 面板，并隐含 fused-only。任一投影的指数跨度超过 15 时整层使用原 scale。EPLB 须先排空旧读者，通过 `expert_views()` 原址搬运 W1、W2 的物理字节及两份 scale，完成后在图外调用 `commit_prepared_update()`。不要重绑槽地址。
+默认权重仍可用。`fused_only=True` 只保留交织 W1，适用于无需 planar 布局的部署。显式选择 `use_routed_n256=True` 会为每个路由专家准备一份 N256 分块权重及固定大小的压缩 scale 面板，并隐含 fused-only。每个专家的两个投影分别按指数跨度选择编码，0～3 用 2 位，4～15 用 4 位，按 K512 分块存放。任一投影超出范围时整层回退到原 scale。EPLB 须先排空旧读者，通过 `expert_views(layout="n256")` 原址搬运 W1、W2 的物理字节及两份 scale，完成后在图外调用 `commit_prepared_update()`。仅更新指定槽的 W1 时可调用 `refresh_gmm1(indices, source_layout="n256")`。
 
 ```python
 routed = prepare_weights_for_mega_moe(l1, l2, use_routed_n256=True)
@@ -200,19 +200,19 @@ fp8_fp4_mega_moe(y, routed.l1, routed.l2, buf, shared.l1, shared.l2, activation_
 
 主模型 root 预留主草两个原生通信区，草稿可用 `base=root` 建立 view。所有 view 的 eager 调用和图回放须同流串行或用事件排序。捕获前完成权重准备并预热所用的 ID 位宽、权重布局和累计模式。创建 root 前设置 `DEEPEP_EP32_CAPTURE_ON_CALLER=1` 可在调用流捕获，默认沿用运行时流。所有 rank 在相同图外边界执行 `renew_ep32_epoch(root, *live_views)`，每个活跃 view 恰好列一次。调用方须在设备序号耗尽前安排续期，期间禁止并发提交。续期失败后重启作业。
 
-沿用上面的双机 `launch` 数组和 HNS 配置。两端安装相同的新 wheel，每个作业使用新的输出目录。以下 `golden` 命令只需在共享目录生成一次 CPU 参考。快速核对时可省略该命令和 `--golden`。给 `check` 加 `--sweep` 可遍历两种 ID 位宽和全部 1～256 档。
+沿用上面的双机 `launch` 数组和 HNS 配置。压缩面板使用 MegaMoE 协议 20，双机需重新编译并安装同一版 wheel。每个作业使用新的输出目录，可传 `--install-root` 核对 Python 模块和扩展的加载路径。以下 `golden` 命令只需在共享目录生成一次 CPU 参考。快速核对时可省略该命令和 `--golden`。`check --sweep` 对 BS1～256 覆盖 int32 稠密路由和 int64 分散掩码，性能档交叉覆盖两种位宽，BS96 额外检查分组边界、图回放和专家换槽。
 
 ```bash
 fp8=experiments/megamoe/scripts/check_native_fp8.py
 python "$fp8" golden --bs 96 --out "$CASE/stair"
 "${launch[@]}" "$fp8" check --bs 96 --golden "$CASE/stair" --out "$CASE/fp8"
-DEEPEP_EP32_CAPTURE_ON_CALLER=1 "${launch[@]}" "$fp8" check --bs 96 --out "$CASE/caller"
+DEEPEP_EP32_CAPTURE_ON_CALLER=1 "${launch[@]}" "$fp8" check --sweep --out "$CASE/caller"
 for arm in ordinary native; do
     "${launch[@]}" "$fp8" perf --arm "$arm" --out "$CASE/perf-$arm"
 done
 ```
 
-`ordinary` 使用普通 EP32，`plain` 使用原生调度与普通权重，`native` 使用原生调度与 N256。性能测试要求关闭 timer、两机时钟已同步，按 Ascend950 每微秒 1000 tick 校准设备时钟。默认主草各七档，40 套独立权重自然轮换，预热 80 轮，正式 160 轮。每轮取 32 rank 中的最大硬件时长，保留慢轮。任一 rank 放行误差超过 20 微秒的轮次按相同 bank 位置补采。各 rank 的 `report.json` 和每批 `raw.json` 保存结果及放行误差。
+`ordinary` 使用普通 EP32，`plain` 使用原生调度与普通权重，`native` 使用原生调度与 N256。性能测试要求关闭 timer、两机时钟已同步，按 Ascend950 每微秒 1000 tick 校准设备时钟。默认容量 256，主模型 11 档、草稿 10 档。对照容量 96 的结果时，两组均加 `--capacity 96 --bs 96`。40 套独立权重自然轮换，预热 80 轮，正式 160 轮，按 1.5 ms 间隔放行单次 eager 内核。每轮取 32 rank 中的最大硬件时长，保留慢轮。从首个放行误差超过 20 微秒的轮次起，所有 rank 按原权重顺序补采。各 rank 的 `report.json` 和每批 `raw.json` 保存结果及放行误差。
 
 ## 2. 编译安装
 

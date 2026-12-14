@@ -12,7 +12,17 @@ from deep_ep_experimental.megamoe import renew_ep32_epoch
 from deep_ep_experimental.megamoe.performance import read_kernel_samples
 from deep_ep_experimental.megamoe.reference import error_metrics, make_weights, native_stair
 
-BATCHES = {416: (6, 24, 48, 72, 96, 120, 144), 128: (5, 20, 40, 60, 80, 100, 120)}
+BATCHES = {416: (6, 24, 48, 72, 95, 96, 97, 120, 127, 144, 256), 128: (5, 20, 40, 60, 80, 96, 100, 120, 127, 256)}
+
+
+def samples(e, batches, dense, sweep=True):
+    for bs in batches:
+        for mode in ("dense", "scatter"):
+            if not sweep or bs in BATCHES[e] or dense == (mode == "dense"):
+                yield bs, mode
+        if bs == 96:
+            for mode in ("same", "different", "m32", "m33", "m48", "m49", "m64", "m65"):
+                yield bs, mode
 
 
 def config(e):
@@ -23,6 +33,15 @@ def config(e):
 
 def fixture(e, rank, bs, mode="dense"):
     x, sf, ids, coeff = native_stair(rank, bs, e == 128)
+    if mode.startswith("m") or mode in ("same", "different"):
+        # One remote source per destination, with a known E0 count on every rank.
+        local = e // WORLD
+        peer = rank ^ 16
+        ids[:] = peer * local + np.arange(1, ids.shape[1] + 1)
+        count = int(mode[1:]) if mode.startswith("m") else bs
+        ids[:count, 0] = peer * local
+        if mode in ("same", "different"):
+            ids[:, 1] = (peer ^ int(mode == "different")) * local + 1
     if mode == "hot":
         ids[:] = np.arange(ids.shape[1])
     if mode == "scatter":
@@ -47,7 +66,8 @@ def install(buf, sample):
 
 def swap(owner):
     before = owner._addresses(), owner._tables[True].data_ptr()
-    for w, s in owner.expert_views():
+    layout = "n256" if getattr(owner, "native_n256", False) else "fused"
+    for w, s in owner.expert_views(layout=layout):
         for slots in (w, s):
             a, b = (t.view(torch.uint8) for t in slots[:2])
             tmp = a.clone()
@@ -76,8 +96,8 @@ def check(args, group, buffers, cases, log, stream):
             ids = native.buf.topk_idx.to(dtype)
             native.buf.topk_idx = ids
             ref.buf.topk_idx = ref.buf.topk_idx.to(dtype)
-            for bs in args.batches[e]:
-                sample, baseline = fixture(e, rank, bs)
+            for bs, mode in samples(e, args.batches[e], dtype == torch.int32, args.sweep):
+                sample, baseline = fixture(e, rank, bs, mode)
                 install(native.buf, sample)
                 install(ref.buf, baseline)
                 ref.forward(bs, stats=False)
@@ -94,8 +114,8 @@ def check(args, group, buffers, cases, log, stream):
                               output=golden.digest((actual.view(np.uint32) >> 16).astype("<u2")),
                               different=int((actual.view(np.uint32) != expected.view(np.uint32)).sum()),
                               **error_metrics(actual, expected))
-                log[f"{e}/{dtype}/{bs}"] = report
-                if args.golden:
+                log[f"{e}/{dtype}/{bs}/{mode}"] = report
+                if args.golden and mode == "dense":
                     spec = golden.contract(config(e), WORLD, bs, "fp8", "stair", 0)
                     cpu, counts, _ = golden.load(args.golden, spec, rank)
                     np.testing.assert_array_equal(counts, stats)
@@ -104,7 +124,11 @@ def check(args, group, buffers, cases, log, stream):
                     assert report["mixed"] <= 0.1, report
                 assert report["finite"] and not report["different"], report
             # Retain each captured input address, including both ID widths.
-            graphs[e, dtype] = ids, capture(stream, lambda: native.forward(bs))
+            install(native.buf, fixture(e, rank, 96)[0])
+            native.counts.zero_()
+            native.forward(96)
+            stream.synchronize()
+            graphs[e, dtype] = ids, capture(stream, lambda: native.forward(96))
     memory(log, "captured")
     for mode in ("dense", "scatter", "empty", "hot", "swap", "restore"):
         if mode in ("empty", "restore"):
@@ -114,7 +138,8 @@ def check(args, group, buffers, cases, log, stream):
                 swap(native.routed)
         for (e, dtype), (ids, graph) in graphs.items():
             native, ref = cases[e]
-            bs = args.batches[e][-1]
+            bs = 96
+            ref.buf.topk_idx = ref.buf.topk_idx.to(dtype)
             native.buf.topk_idx = ids
             sample, baseline = fixture(e, rank, bs, mode)
             install(native.buf, sample)
@@ -125,20 +150,18 @@ def check(args, group, buffers, cases, log, stream):
             graph.replay()
             graph.replay()
             np.testing.assert_array_equal(native.counts.cpu().numpy(), 9 + 2 * native.expected_counts(sample[2]))
-            assert torch.equal(native.y[:bs].view(torch.int16), ref.y[:bs].view(torch.int16)), (mode, e, dtype)
+            assert torch.isfinite(native.y[:bs]).all() and torch.equal(
+                native.y[:bs].view(torch.int16), ref.y[:bs].view(torch.int16)), (mode, e, dtype)
             log[f"graph/{e}/{dtype}/{mode}"] = True
     memory(log, "updated")
     graph.replay()  # destroy must wait for the last queued replay
 
 
-def aligned_maxima(batches):
-    result = np.full(160, np.nan)
-    for ranks in batches:
-        errors = np.abs([r["error_us"] for r in ranks]).max(axis=0)
-        valid = np.isnan(result) & (errors <= 20)
-        # A late *following* release never invalidates a slow round that began on time.
-        result[valid] = np.max([r["us"] for r in ranks], axis=0)[valid]
-    return result
+def aligned_prefix(ranks):
+    errors = np.abs([r["error_us"] for r in ranks]).max(axis=0)
+    late = np.flatnonzero(errors > 20)
+    stop = int(late[0]) if late.size else len(errors)
+    return np.max([r["us"] for r in ranks], axis=0)[:stop].tolist()
 
 
 def profile(group, banks, bs, stream, path):
@@ -152,14 +175,9 @@ def profile(group, banks, bs, stream, path):
         banks[i % 40].forward(bs, stats=False)
     stream.synchronize()
 
-    def batch():
-        for i in range(160):
-            gate(ticks[i])
-            banks[i % 40].forward(bs, stats=False)
-
-    graph = capture(stream, batch)
-    batches = []
+    maxima, accepted = [], []
     for attempt in range(3):
+        first = len(maxima)
         directory = path / f"bs{bs}-{attempt}"
         directory.mkdir(parents=True, exist_ok=False)
         prof = torch_npu.profiler
@@ -176,22 +194,43 @@ def profile(group, banks, bs, stream, path):
                 calibration.append((end - start, ticks[0, 1].item() - (start + end) // 2))
             rtt, offset = min(calibration)
             start = max(group.all_gather(time.time_ns(), "deadline")) + 300_000_000
-            targets = start + offset + np.arange(160, dtype=np.int64) * 1_000_000
-            ticks[:, 0].copy_(torch.from_numpy(targets))
-            graph.replay()
+            targets = start + offset + np.arange(160 - first, dtype=np.int64) * 1_500_000
+            ticks[first:, 0].copy_(torch.from_numpy(targets))
+            for i in range(first, 160):
+                gate(ticks[i])
+                banks[i % 40].forward(bs, stats=False)
             stream.synchronize()
             session.step()
-        samples = sorted(read_kernel_samples(directory, 160), key=lambda row: row["start_us"])
-        raw = dict(us=[s["duration_us"] for s in samples], rtt_ns=rtt, offset=offset, start=start,
-                   error_us=((ticks[:, 1].cpu().numpy() - targets) / 1000).tolist())
+        trace = read_kernel_samples(directory, 160 - first)
+        variant = banks[0].buf._plan.ep32_variant
+        signatures = {(s["stream_id"], s["device_id"], s["name"]) for s in trace}
+        symbol = "mega_moe_jit" if variant == "mega_moe_ep32" else variant
+        if len(signatures) != 1 or not trace[0]["stream_id"] or symbol not in trace[0]["name"]:
+            raise RuntimeError(f"Expected one stream running {variant}, got {signatures}")
+        raw = dict(us=[s["duration_us"] for s in trace], rtt_ns=rtt, offset_ns=offset, bound_ns=rtt / 2,
+                   start_ns=start, first=first, stream=trace[0]["stream_id"], kernel=trace[0]["name"],
+                   error_us=((ticks[first:, 1].cpu().numpy() - targets) / 1000).tolist())
         (directory / "raw.json").write_text(json.dumps(raw))
-        batches.append(group.all_gather(raw, "samples"))
-        maxima = aligned_maxima(batches)
-        if np.isfinite(maxima).all():
-            return dict(us=maxima.tolist(), mean=float(maxima.mean()), p95=float(np.percentile(maxima, 95)),
-                        maximum=float(maxima.max()), over_ms=int((maxima > 1000).sum()),
-                        over_sec=int((maxima > 1e6).sum()), attempts=len(batches))
-    raise RuntimeError(f"Only {np.isfinite(maxima).sum()} aligned rounds, inspect raw.json and host PTP")
+        # Keep any slow kernel released on time. Resume from the first late gate, including its layer index.
+        prefix = aligned_prefix(group.all_gather(raw, "samples"))
+        accepted.append(len(prefix))
+        maxima.extend(prefix)
+        if len(maxima) == 160:
+            times = np.asarray(maxima)
+            return dict(us=maxima, mean=float(times.mean()), p50=float(np.median(times)),
+                        p95=float(np.percentile(times, 95)), maximum=max(maxima), slowest=int(times.argmax()),
+                        means40=times.reshape(4, 40).mean(axis=1).tolist(), accepted=accepted,
+                        over_ms=np.flatnonzero(times > 1000).tolist(), over_sec=np.flatnonzero(times > 1e6).tolist())
+    raise RuntimeError(f"Only {len(maxima)} aligned rounds, inspect raw.json and host PTP")
+
+
+def storage_ranges(owner):
+    tensors = [t for record in owner._records for pair in record for t in pair]
+    tensors.extend(owner._tables.values())
+    if owner.use_routed_n256:
+        tensors.append(owner._panels)
+    # A fused-only record may reference the same W1 twice within one bank.
+    return {(s.data_ptr(), s.data_ptr() + s.nbytes()) for s in (t.untyped_storage() for t in tensors)}
 
 
 def run(args, group):
@@ -199,11 +238,21 @@ def run(args, group):
     rank = group.rank()
     path = args.out / f"rank{rank}"
     path.mkdir(parents=True, exist_ok=False)
-    log = dict(torch=torch.__version__, rank=rank, arm=args.arm, host=os.uname().nodename)
+    import deep_ep
+    import deep_ep_experimental.megamoe as megamoe
+    from deep_ep._native import require_native
+
+    modules = (deep_ep, require_native("MegaMoE"), megamoe, _extension())
+    paths = {m.__name__: str(Path(m.__file__).resolve()) for m in modules}
+    if args.install_root and any(not Path(p).is_relative_to(args.install_root.resolve()) for p in paths.values()):
+        raise RuntimeError(f"Modules outside {args.install_root}: {paths}")
+    log = dict(torch=torch.__version__, rank=rank, arm=args.arm, host=os.uname().nodename,
+               capacity=args.capacity, modules=paths)
     buffers, cases = [], {}
 
     def buffer(e, ordinary=False):
-        buf = SymmBuffer(group, **config(e)["model"], num_max_tokens_per_rank=256, base=buffers[0] if buffers else None)
+        buf = SymmBuffer(group, **config(e)["model"], num_max_tokens_per_rank=args.capacity,
+                         base=buffers[0] if buffers else None)
         buffers.append(buf)
         assert buf._backend_name == "ep32" and buf._plan.native_enabled
         if ordinary:
@@ -222,12 +271,16 @@ def run(args, group):
                 memory(log, f"before/{e}")
                 raw = make_weights(e // WORLD, 5120, 2304, 20261029 + rank)
                 shared = make_weights(1, 5120, 2304, 20361029, native_fp8=True)
-                banks, seen = [], set()
+                banks, seen, ranges = [], set(), []
                 for i in range(1 if ref else 40):
                     r, rh = prepare_bank(raw, False, torch, tiled=args.arm == "native")
                     s, sh = prepare_bank(shared, True, torch)
+                    if i == 0:
+                        hashes = rh + sh
+                    assert rh + sh == hashes
                     banks.append(DeviceCase(buf, config(e), "fp8", group, r, s))
                     for owner in (r, s):
+                        ranges.extend(storage_ranges(owner))
                         table = owner._tables[True].cpu().numpy()
                         if owner.use_routed_n256:
                             np.testing.assert_array_equal(table[:2], table[4:6])
@@ -235,7 +288,10 @@ def run(args, group):
                         slots = set(table[:4].ravel())
                         assert len(slots) == 4 * owner.count and not slots.intersection(seen)
                         seen.update(slots)
-                log[f"weights/{e}"] = dict(hashes=rh + sh, banks=len(banks), slots=len(seen),
+                ranges.sort()
+                assert all(a[1] <= b[0] for a, b in zip(ranges, ranges[1:]))
+                log[f"weights/{e}"] = dict(hashes=hashes, banks=len(banks), slots=len(seen),
+                                           storage_bytes=sum(end - start for start, end in ranges),
                                            panels=r._panels.numel() if r.use_routed_n256 else 0)
                 memory(log, f"prepared/{e}")
                 if ref:
@@ -252,6 +308,13 @@ def run(args, group):
                     assert torch.equal(case.y.view(torch.int16), banks[0].y[:96].view(torch.int16))
                     np.testing.assert_array_equal(case.counts.cpu().numpy(), case.expected_counts(sample[2]))
                     small.destroy()
+                    if getattr(r, "native_n256", False):
+                        before = r._addresses(), r._table.data_ptr()
+                        r.update(*plain.expert_views(layout="planar"), input_layout="planar_nz")
+                        first = [(w[:1], sf[:1]) for w, sf in plain.expert_views(layout="fused")]
+                        r.update_experts([0], *first, input_layout="prepared")
+                        r.refresh_gmm1([0], source_layout="n256")
+                        assert before == (r._addresses(), r._table.data_ptr())
                 del raw, shared
                 memory(log, f"released/{e}")
                 if not ref:
@@ -281,13 +344,20 @@ if __name__ == "__main__":
     parser.add_argument("mode", choices=("check", "golden", "perf"))
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--golden", type=Path)
+    parser.add_argument("--install-root", type=Path)
     parser.add_argument("--model", choices=("main", "draft", "both"), default="both")
     parser.add_argument("--arm", choices=("native", "ordinary", "plain"), default="native")
+    parser.add_argument("--capacity", type=int, choices=(96, 256), default=256)
     parser.add_argument("--bs", type=int, nargs="+")
     parser.add_argument("--sweep", action="store_true")
     args = parser.parse_args()
     models = {"main": [416], "draft": [128], "both": [416, 128]}[args.model]
-    args.batches = {e: list(range(1, 257)) if args.sweep else args.bs or BATCHES[e] for e in models}
+    if args.sweep and (args.bs or args.capacity != 256):
+        parser.error("--sweep requires capacity 256 and selects all batches")
+    if args.bs and any(not 1 <= bs <= args.capacity for bs in args.bs):
+        parser.error("batch size outside requested capacity")
+    args.batches = {e: range(1, 257) if args.sweep else args.bs or [b for b in BATCHES[e] if b <= args.capacity]
+                    for e in models}
     if args.mode == "golden":
         for e in models:
             for bs in args.batches[e]:
