@@ -1,5 +1,6 @@
 """Two-host EP32 FP8 validation. Use PTP-synchronized hosts for performance runs."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -32,8 +33,9 @@ def config(e):
     return dict(model=model, seed=20261029, shared_fixture="native-fp8", shared_dtype="fp8", activation_clamp=10)
 
 
-def fixture(e, rank, bs, mode="dense"):
-    x, sf, ids, coeff = native_stair(rank, bs, e == 128)
+def fixture(e, rank, bs, mode="dense", prefix=None):
+    x, sf, ids, coeff = (native_stair(rank, bs, e == 128) if prefix is None else
+                         (a[:bs].copy() for a in prefix))
     local = e // WORLD
     if mode in ("mixed", "local"):
         ids[:] = (rank if mode == "local" else rank ^ 16) * local + np.arange(ids.shape[1])
@@ -95,7 +97,8 @@ def memory(log, label):
 
 
 def native_hits(timer):
-    names = ("up_ub", "up_gm", "down_gm", "senders", "forwarders", "helper_slices", "local_first")
+    names = ("up_ub", "up_gm", "down_gm", "senders", "forwarders", "helper_slices", "local_first",
+             "w4_contiguous", "w4_pitched", "input_barriers", "scale_windows", "scale_bytes")
     start = 2 * (len(FIXED_NAMES) + len(DYNAMIC_NAMES) * MAX_DYNAMIC_ITER)
     cores = timer[:84 * COUNTERS_PER_CORE].view(84, -1)
     return dict(zip(names, cores[:, start:start + len(names)].cpu().numpy().sum(0).tolist()))
@@ -120,19 +123,21 @@ def change_panel(cases, mode, saved):
         assert w._panels[0, 1].item() == int(mode == "repack")
 
 
-def check(args, group, buffers, cases, log, stream):
+def check(args, group, buffers, cases, log, stream, timer):
     rank, graphs = group.rank(), {}
-    timer = buffers[0].allocate_timer() if buffers[0].timer_enabled else None
     for e, (native, ref) in cases.items():
+        full = native_stair(rank, 256, e == 128) if args.sweep else None
         for dtype in (torch.int32, torch.int64):
             ids = native.buf.topk_idx.to(dtype)
             native.buf.topk_idx = ids
             ref.buf.topk_idx = ref.buf.topk_idx.to(dtype)
             for bs, mode in samples(e, args.batches[e], dtype == torch.int32, args.sweep):
                 key = log["pending"] = f"{e}/{dtype}/{bs}/{mode}"
-                sample, baseline = fixture(e, rank, bs, mode)
+                prefix = full if bs not in BATCHES[e] else None
+                sample, baseline = fixture(e, rank, bs, mode, prefix)
                 stats = native.expected_counts(sample[2])
-                report = log[key] = dict(rows=stats.tolist(), ids=golden.digest(sample[2]), inputs=golden.digest(*sample))
+                report = log[key] = dict(source_bs=bs if prefix is None else 256, rows=stats.tolist(),
+                                         ids=golden.digest(sample[2]), inputs=golden.digest(*sample))
                 install(native.buf, sample)
                 install(ref.buf, baseline)
                 ref.forward(bs, stats=False)
@@ -155,19 +160,37 @@ def check(args, group, buffers, cases, log, stream):
                         eligible = np.count_nonzero((stats >= 33) & (stats <= 48))
                         assert hits["up_ub"] + hits["up_gm"] == 18 * eligible, report
                         assert hits["down_gm"] == 20 * eligible, report
+                        assert hits["scale_windows"] == (18 * 2 + 20) * eligible, report
+                        assert hits["scale_bytes"] == (18 * 20 + 20 * 9) * 512 * eligible, report
+                        regular = np.count_nonzero(stats) - eligible
+                        assert hits["w4_contiguous"] == (18 * 40 + 20 * 18) * regular, report
+                        assert not hits["w4_pitched"], report
+                    assert hits["input_barriers"] == int((e, bs) != (416, 96)), report
                     if e == 416 and bs == 96:
                         assert hits["senders"] == hits["forwarders"] == 16, report
+                        if mode == "dense":
+                            assert hits["helper_slices"] == 8, report
                 other = log.get(f"{e}/{torch.int32}/{bs}/{mode}")
                 if dtype == torch.int64 and other:
                     assert other["output"] == report["output"], report
                 if args.golden and mode == "dense":
-                    spec = golden.contract(config(e), WORLD, bs, "fp8", "stair", 0)
+                    spec = golden.contract(config(e), WORLD, report["source_bs"], "fp8", "stair", 0)
                     cpu, counts, _ = golden.load(args.golden, spec, rank)
-                    np.testing.assert_array_equal(counts, stats)
+                    if prefix is None:
+                        np.testing.assert_array_equal(counts, stats)
+                    cpu = cpu[:bs]
                     report["cpu"] = error_metrics(actual, cpu)
                     report["mixed"] = float(np.max(np.abs(actual - cpu) / np.maximum(1, np.abs(cpu))))
                     assert report["mixed"] <= 0.1, report
                 assert report["finite"] and not report["different"], report
+                if mode == "dense" and timer is None and prefix is None:
+                    # Instantiate the no-stats JIT variant for both ID widths, outside capture.
+                    log["pending"] = key + "/no_stats"
+                    native.y[:bs].fill_(float("nan"))
+                    native.forward(bs, stats=False)
+                    assert torch.equal(native.y[:bs].view(torch.int16), ref.y[:bs].view(torch.int16)), key
+                    report["no_stats"] = native.buf._plan.ep32_variant
+                    assert report["no_stats"] == variant.removesuffix("_acc") and "_acc" not in report["no_stats"]
                 log["last_pass"] = log.pop("pending")
             # Retain each captured input address, including both ID widths.
             for bs in args.graph_batches:
@@ -273,8 +296,12 @@ def profile(group, banks, bs, stream, path):
         maxima.extend(prefix)
         if len(maxima) == 160:
             times = np.asarray(maxima)
+            last = banks[-1].y[:bs]
+            assert torch.isfinite(last).all() and torch.equal(last.view(torch.int16), banks[0].y[:bs].view(torch.int16))
             return dict(us=maxima, mean=float(times.mean()), p50=float(np.median(times)),
                         p95=float(np.percentile(times, 95)), maximum=max(maxima), slowest=int(times.argmax()),
+                        output=golden.digest(last.view(torch.int16).cpu().numpy()),
+                        means80=times.reshape(2, 80).mean(axis=1).tolist(),
                         means40=times.reshape(4, 40).mean(axis=1).tolist(), accepted=accepted,
                         over_ms=np.flatnonzero(times > 1000).tolist(), over_sec=np.flatnonzero(times > 1e6).tolist())
     raise RuntimeError(f"Only {len(maxima)} aligned rounds, inspect raw.json and host PTP")
@@ -304,7 +331,10 @@ def run(args, group):
         raise RuntimeError(f"Modules outside {args.install_root}: {paths}")
     log = dict(torch=torch.__version__, rank=rank, arm=args.arm, host=os.uname().nodename,
                capacity=args.capacity, modules=paths)
-    buffers, cases = [], {}
+    header = Path(deep_ep.__file__).parent / "_kernel_src/megamoe/mte/kernels/mega_moe/catlass_gmm/block_prologue_a8w4.hpp"
+    if header.is_file():
+        log["prologue_sha256"] = hashlib.sha256(header.read_bytes()).hexdigest()
+    buffers, cases, timer = [], {}, None
 
     def buffer(e, ordinary=False):
         buf = SymmBuffer(group, **config(e)["model"], num_max_tokens_per_rank=args.capacity,
@@ -361,7 +391,13 @@ def run(args, group):
                     install(buf, sample)
                     case = DeviceCase(small, config(e), "fp8", group, plain, s)
                     case.counts = torch.zeros(plain.count + 1, device="npu", dtype=torch.int32)[1:]
-                    case.forward(bs)
+                    if buf.timer_enabled and timer is None:
+                        timer = buf.allocate_timer()
+                    case.forward(bs, timer=timer)
+                    if timer is not None:
+                        hits = log[f"plain/{e}/{bs}"] = native_hits(timer)
+                        # Local-only routes give each of the first TopK experts one full BS slice.
+                        assert hits["w4_pitched"] == (18 * 40 + 20 * 18) * sample[2].shape[1], hits
                     banks[0].forward(bs, stats=False)
                     assert torch.equal(case.y[:bs].view(torch.int16), banks[0].y[:bs].view(torch.int16))
                     np.testing.assert_array_equal(case.counts.cpu().numpy(), case.expected_counts(sample[2]))
@@ -392,7 +428,7 @@ def run(args, group):
                             print(e, bs, {k: v for k, v in result.items() if k != "us"}, flush=True)
         if cases:
             with torch.npu.stream(stream):
-                check(args, group, buffers, cases, log, stream)
+                check(args, group, buffers, cases, log, stream, timer)
         for buf in reversed(buffers):
             buf.destroy()
     finally:
@@ -425,7 +461,7 @@ if __name__ == "__main__":
                     args.bs or [b for b in BATCHES[e] if b <= args.capacity] or [args.capacity] for e in models}
     if args.mode == "golden":
         for e in models:
-            for bs in args.batches[e]:
+            for bs in BATCHES[e] if args.sweep else args.batches[e]:
                 golden.prepare(config(e), WORLD, bs, range(WORLD), args.out, input_kind="fp8", routing="stair")
     else:
         if args.mode == "check" and args.arm != "native":

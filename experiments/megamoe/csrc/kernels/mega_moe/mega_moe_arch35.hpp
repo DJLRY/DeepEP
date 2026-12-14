@@ -1268,6 +1268,9 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
             ResetSyncStatus<TopkWeightsPrefetch>(aivJob_, params_, resetBatchElementCount_, resetTensor_);
             PipeBarrier<PIPE_ALL>();
             SyncAll<true>();
+#ifdef DEEPEP_MEGAMOE_TIMER
+            if (aivJob_.jobIndex == 0U) ++timer_.native[AscendTimerDevice::InputBarriers];
+#endif
         }
     } else {
         // Each AIC owns its signal across graph replays. AIV counters advance twice per launch.

@@ -202,14 +202,15 @@ fp8_fp4_mega_moe(y, routed.l1, routed.l2, buf, shared.l1, shared.l2, activation_
 
 沿用上面的双机 `launch` 数组和 HNS 配置。压缩面板使用 MegaMoE 协议 20，双机需重新编译并安装同一版 wheel。每个作业使用新的输出目录，可传 `--install-root` 核对 Python 模块和扩展的加载路径。以下 `golden` 命令只需在共享目录生成一次 CPU 参考。快速核对时可省略该命令和 `--golden`。
 
-`check --sweep` 在容量 256 验证 BS1～256 的 int32 稠密和 int64 分散掩码，重点档交叉验证两种位宽，每 rank 主模型 534 项、草稿 532 项。BS96 额外检查专家行数边界。图回放覆盖换槽、续期及面板从 2 位到 4 位、失效和恢复，扫描默认捕获 BS24、60、96，可用 `--graph-bs` 指定。显式传入 `--bs` 时默认捕获首个档位，可传 `--capacity 24 --bs 24` 测小容量。
+`check --sweep` 在容量 256 验证 BS1～256 的 int32 稠密和 int64 分散掩码，每 rank 主模型 534 项、草稿 532 项。21 个性能档按实际 BS 生成输入并交叉验证两种位宽，其他档取 BS256 前缀。显式 `--bs` 始终按实际 BS 生成，默认捕获首档。关闭 timer 时，独立生成的稠密档额外验证无统计变体。BS96 另测专家行数边界。图回放覆盖换槽、续期及面板从 2 位到 4 位、失效和恢复，扫描默认捕获 BS24、60、96，可用 `--graph-bs` 指定。
 
-单独用 `DEEPEP_MEGAMOE_TIMER=ON` 构建诊断版时，`check` 将实际专家行数和每核汇总的紧凑写回、调度计数记录到 `report.json`，校验每个 33～48 行专家完成 18 个 GMM1 和 20 个 GMM2 tile。正式扫描与性能测量使用关闭 timer 的同版构建。
+用 `DEEPEP_MEGAMOE_TIMER=ON` 单独构建诊断版。检查 `report.json` 的普通 NZ 跨距与 N256 连续搬运块数、输入会合次数、压缩 scale 窗口和读取字节数，以及每个紧凑专家的 18 个 GMM1 和 20 个 GMM2 tile。正式扫描与性能测量使用关闭 timer 的同版构建。对照、候选、诊断版各用独立 JIT 缓存，每版先冷启动，再复用缓存运行，核对两端模块路径和 `prologue_sha256`。
 
 ```bash
 fp8=experiments/megamoe/scripts/check_native_fp8.py
-"${launch[@]}" "$fp8" check --model main --bs 69 70 72 95 96 97 --graph-bs 24 96 --out "$CASE/main-boundary"
-"${launch[@]}" "$fp8" check --model draft --bs 42 43 60 --graph-bs 24 60 --out "$CASE/draft-boundary"
+"${launch[@]}" "$fp8" check --model main --capacity 96 --bs 96 --out "$CASE/main-cap96"
+"${launch[@]}" "$fp8" check --model main --bs 48 69 70 72 95 96 97 120 --graph-bs 24 96 --out "$CASE/main-boundary"
+"${launch[@]}" "$fp8" check --model draft --bs 40 42 43 60 80 --graph-bs 24 60 --out "$CASE/draft-boundary"
 python "$fp8" golden --bs 96 --out "$CASE/stair"
 "${launch[@]}" "$fp8" check --bs 96 --golden "$CASE/stair" --out "$CASE/fp8"
 DEEPEP_EP32_CAPTURE_ON_CALLER=1 "${launch[@]}" "$fp8" check --sweep --out "$CASE/caller"

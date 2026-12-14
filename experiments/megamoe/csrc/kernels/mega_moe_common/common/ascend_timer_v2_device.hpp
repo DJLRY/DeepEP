@@ -9,8 +9,9 @@
 
 class DEEPEP_MEGAMOE_TIMER_DEVICE {
 public:
-#if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_EP32_N256)
-    enum NativeCounter { UpUb, UpGm, DownGm, Sender, Forwarder, Helper, LocalFirst, NativeCount };
+#if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_EP32_NATIVE)
+    enum NativeCounter { UpUb, UpGm, DownGm, Sender, Forwarder, Helper, LocalFirst,
+                         W4Contiguous, W4Pitched, InputBarriers, ScaleWindows, ScaleBytes, NativeCount };
     uint32_t native[NativeCount]{};
 #endif
     __aicore__ inline void Init(GM_ADDR timerAddr)
@@ -215,7 +216,7 @@ public:
                             coreId_ * DEEPEP_MEGAMOE_TIMER_NAMESPACE::DYNAMIC_ITER_PER_CORE_ALIGN + typeId;
             WriteValue(index, dynamicCounts_[typeId]);
         }
-#if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_EP32_N256)
+#if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_EP32_NATIVE)
         // Use the existing per-core alignment padding only in diagnostic builds.
         using namespace DEEPEP_MEGAMOE_TIMER_NAMESPACE;
         static_assert(N_TIMING_COUNTER_PER_CORE + NativeCount <= N_TIMING_COUNTER_PER_CORE_ALIGN);

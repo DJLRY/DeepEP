@@ -190,6 +190,9 @@ public:
         addr_ = {addr.aGlobal, addr.bGlobal, addr.aScaleGlobal, addr.bScaleGlobal};
         output_ = output;
         if constexpr (g_coreType == AscendC::AIV) {
+#if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_EP32_NATIVE)
+            block_.op.timer = addr.timer;
+#endif
 #ifdef DEEPEP_EP32_N256
             block_.params.layoutPrologueB = tla::MakeLayout<W, LayoutB>(config.k, 256U);
 #else

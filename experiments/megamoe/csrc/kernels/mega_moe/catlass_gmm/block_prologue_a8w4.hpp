@@ -99,6 +99,9 @@ public:
     using LayoutPrologueB = typename TileCopy::LayoutPrologueB;
 
     static constexpr uint32_t L1B_STAGES = DispatchPolicy::L1B_STAGES;
+#if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_EP32_NATIVE)
+    AscendTimerDevice* timer = nullptr;
+#endif
 
     struct Params {
         TileShapeL1 tileShapeL1;
@@ -236,6 +239,12 @@ public:
                     if constexpr (Steps == 9) DataCopy(codes[4096U], src[8192U], 512U);
                 } else DataCopy(codes, src, window * 1024U);
                 SetFlag<HardEvent::MTE2_V>(codeSlot);
+#ifdef DEEPEP_MEGAMOE_TIMER
+                if (timer) {
+                    ++timer->native[AscendTimerDevice::ScaleWindows];
+                    timer->native[AscendTimerDevice::ScaleBytes] += window * (narrow ? 512U : 1024U);
+                }
+#endif
             }
             if (i + 1U < Steps) prefetch(i + 1U);
             auto packed = ub(slot * 32768U);
@@ -294,6 +303,9 @@ public:
             AscendC::CrossCoreSetFlag<SYNC_MODE, PIPE_MTE3>(AIV_SYNC_AIC_FLAG + l1BListId);
             l1BListId = (l1BListId + 1U) % L1B_STAGES;
         }
+#ifdef DEEPEP_MEGAMOE_TIMER
+        if (timer) timer->native[pitch == 256U ? AscendTimerDevice::W4Contiguous : AscendTimerDevice::W4Pitched] += k / 128U;
+#endif
     }
 #endif
 
