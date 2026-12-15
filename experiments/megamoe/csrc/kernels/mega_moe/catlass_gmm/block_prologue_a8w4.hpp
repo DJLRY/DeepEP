@@ -151,6 +151,10 @@ public:
         l1BListId = ubListId = 0;
 #ifdef DEEPEP_EP32_N256
         scaleBank = 0;
+        if (scalePanel) {
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(scaleEvent);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(scaleEvent);
+        }
 #endif
         for (uint32_t i = 0; i < UB_STAGES; ++i) {
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ubEventList[i]);
@@ -169,6 +173,12 @@ public:
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ubEventList[i]);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ubEventList[i]);
         }
+#ifdef DEEPEP_EP32_N256
+        if (scalePanel) {
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(scaleEvent);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(scaleEvent);
+        }
+#endif
         active_ = false;
     }
 
@@ -180,6 +190,8 @@ public:
 
 #ifdef DEEPEP_EP32_N256
     uint32_t scaleBank = 0;
+    __gm__ uint8_t* scalePanel = nullptr;
+    static constexpr uint16_t scaleEvent = PackedNzFp4::UB_STAGES;
     template <uint32_t Bits>
     CATLASS_DEVICE_SIMD_VF void ExpandScale(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst, uint8_t base, uint16_t steps)
     {
@@ -284,15 +296,37 @@ public:
 
 #ifdef DEEPEP_EP32_NATIVE
     // Each K128 chunk is four K32 rows of 4096 packed bytes. The DMA gap is in 32-byte blocks.
-    CATLASS_DEVICE void StreamNativeW4(__gm__ uint8_t* base, uint32_t k, uint32_t pitch, uint32_t window, bool bypass)
+    CATLASS_DEVICE void StreamNativeW4(__gm__ uint8_t* base, uint32_t k, uint32_t pitch, uint32_t window, bool bypass,
+                                        uint32_t tile, const Params& params)
     {
         AscendC::GlobalTensor<uint8_t> w;
         w.SetGlobalBuffer(base);
         if (bypass) w.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         const AscendC::DataCopyParams copy(pitch == 256U ? 1U : 4U, pitch == 256U ? 512U : 128U,
                                            static_cast<uint16_t>((pitch - 256U) / 2U), 0U);
+#ifdef DEEPEP_EP32_N256
+        // Ordinary W4 occupies [0,192) KiB. One physical K512 needs 2 KiB codes and 4 KiB decoded.
+        static_assert(ArchTag::UB_SIZE >= 198U * 1024U);
+        auto codes = params.resource.ubBuf.template GetBufferByByte<uint8_t>(192U * 1024U);
+        auto decoded = params.resource.ubBuf.template GetBufferByByte<uint8_t>(194U * 1024U);
+        AscendC::GlobalTensor<uint8_t> scales;
+        uint32_t header = 0;
+        if (scalePanel) {
+            header = AscendC::ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(scalePanel));
+            scales.SetGlobalBuffer(scalePanel + 32U + tile * k * 4U);
+            scales.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        }
+#endif
         for (uint32_t first = 0; first < k; first += window) {
             const uint32_t count = Min(window, k - first);
+#ifdef DEEPEP_EP32_N256
+            const uint32_t half = first % 512U;
+            const uint32_t steps = (k - first >= 512U) ? 2U : 1U;
+            if (scalePanel && !half) {
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(scaleEvent);
+                AscendC::DataCopy(codes, scales[first * 4U], steps * (header & 256U ? 512U : 1024U));
+            }
+#endif
             for (uint32_t offset = 0; offset < count; offset += 128U) {
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ubListId);
                 auto packed = ubCastInTensor[ubListId].template ReinterpretCast<uint8_t>();
@@ -300,6 +334,29 @@ public:
                 DecodeNz(l1BTensorList[l1BListId][offset * 256U], 32768U / AscendC::GetVecLen(), offset == 0U);
                 ubListId = (ubListId + 1U) % UB_STAGES;
             }
+#ifdef DEEPEP_EP32_N256
+            if (scalePanel) {
+                // DecodeNz acquired the B slot and fenced MTE2, including the preceding code load.
+                if (!half) {
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(scaleEvent);
+                    auto* src = reinterpret_cast<__ubuf__ uint8_t*>(codes.GetPhyAddr());
+                    auto* dst = reinterpret_cast<__ubuf__ uint8_t*>(decoded.GetPhyAddr());
+                    if (header & 256U) ExpandScale<2>(src, dst, header & 255U, steps);
+                    else ExpandScale<4>(src, dst, header & 255U, steps);
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(scaleEvent);
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(scaleEvent);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(scaleEvent);
+                }
+                auto sb = params.resource.l1Buf.template GetBufferByByte<uint8_t>((224U + l1BListId * 256U) * 1024U);
+                // Split K512 within each N16 group. The final standalone K256 is already contiguous.
+                if (count == 256U && (half || steps == 2U))
+                    AscendC::DataCopy(sb, decoded[half / 2U], AscendC::DataCopyParams{16U, 4U, 4U, 0U});
+                else
+                    AscendC::DataCopy(sb, decoded, count * 8U);
+                if (half || count == 512U || steps == 1U)
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(scaleEvent);
+            }
+#endif
             AscendC::CrossCoreSetFlag<SYNC_MODE, PIPE_MTE3>(AIV_SYNC_AIC_FLAG + l1BListId);
             l1BListId = (l1BListId + 1U) % L1B_STAGES;
         }

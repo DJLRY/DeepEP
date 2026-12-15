@@ -112,8 +112,30 @@ class A8W4MatmulPipeline {
 #ifdef DEEPEP_EP32_N256
     GM_ADDR panel_ = nullptr;
 #ifdef DEEPEP_MEGAMOE_TIMER
-    AscendTimerDevice* compactTimer_ = nullptr;
+    AscendTimerDevice* projectionTimer_ = nullptr;
 #endif
+    __aicore__ inline void SelectPanel(GM_ADDR panel, bool compact)
+    {
+        // Raw B scales have a separate K lifetime. Streamed scales share the B slot's credit.
+        const uint32_t depth = compact ? CompactL1::stages : 2U;
+        if (depth != depth_ || (panel_ == nullptr) != (panel == nullptr)) End();
+        depth_ = depth;
+        panel_ = panel;
+        if constexpr (g_coreType == AscendC::AIC) {
+            block_.compact = compact;
+            block_.panelScale = panel && !compact;
+        } else {
+            block_.op.scalePanel = compact ? nullptr : panel;
+        }
+    }
+
+    __aicore__ inline void CheckPanelTile(uint32_t n, uint32_t cols)
+    {
+        if (panel_ && (cols != 256U || n % 256U || n + cols > config_.n)) {
+            SelectPanel(nullptr, false);
+            Begin();
+        }
+    }
 #endif
 #ifdef DEEPEP_MEGAMOE_ROCE
     bool bypassWeight_ = false;
@@ -164,18 +186,16 @@ public:
                          (config.k == 5120U && config.n == 4608U) || (config.k == 2304U && config.n == 5120U));
 #endif
 #ifdef DEEPEP_EP32_N256
-        // AIC and its AIV0 switch only at the same problem boundary, after all old credits return.
-        const bool compact = addr.panel && config.m >= 33U && config.m <= 48U &&
-                             ((config.n == 4608U && config.k == 5120U) ||
-                              (config.n == 5120U && config.k == 2304U && addr.activationToGmm2Flag));
-        uint32_t depth = compact ? CompactL1::stages : 2U;
-        if (depth != depth_) End();
-        depth_ = depth;
-        panel_ = compact ? addr.panel : nullptr;
+        // Row 6 is null if either projection of any expert failed panel validation.
+        const auto bases = reinterpret_cast<uint64_t>(addr.bGlobal) | reinterpret_cast<uint64_t>(addr.panel);
+        const bool eligible = addr.panel && !C::IS_SHARED && !Next::IS_SHARED && !(bases & 31U) &&
+                              ((config.n == 4608U && config.k == 5120U) || (config.n == 5120U && config.k == 2304U));
+        const bool compact = eligible && config.m >= 33U && config.m <= 48U &&
+                             (config.k == 5120U || addr.activationToGmm2Flag);
+        SelectPanel(eligible ? addr.panel : nullptr, compact);
 #ifdef DEEPEP_MEGAMOE_TIMER
-        compactTimer_ = compact ? addr.timer : nullptr;
+        projectionTimer_ = addr.timer;
 #endif
-        if constexpr (g_coreType == AscendC::AIC) block_.compact = compact;
 #endif
 #ifdef DEEPEP_EP32_NATIVE
         if constexpr (g_coreType == AscendC::AIC) {
@@ -235,6 +255,9 @@ protected:
     __aicore__ inline bool ComputeProjection(uint32_t m, uint32_t weightN, uint32_t rows, uint32_t cols,
                                              uint32_t outputN, __gm__ int32_t* credit = nullptr, int32_t sequence = 0)
     {
+#ifdef DEEPEP_EP32_N256
+        CheckPanelTile(weightN, cols);
+#endif
         auto a = Tensor<A>(addr_.aGlobal, tla::MakeLayout<A, LayoutA>(config_.m, config_.k));
         auto sa =
             Tensor<SA>(addr_.aScaleGlobal, tla::MakeMxScaleLayout<SA, LayoutScaleA, false>(config_.m, config_.scaleK));
@@ -248,9 +271,9 @@ protected:
         const bool direct = block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB,
                                    config_.m < 256U, credit, sequence);
 #if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_EP32_N256)
-        if (compactTimer_) {
+        if (projectionTimer_ && depth_ == CompactL1::stages) {
             using T = AscendTimerDevice;
-            ++compactTimer_->native[config_.k == 2304U ? T::DownGm : direct ? T::UpUb : T::UpGm];
+            ++projectionTimer_->native[config_.k == 2304U ? T::DownGm : direct ? T::UpUb : T::UpGm];
         }
 #endif
         return direct;
@@ -260,24 +283,27 @@ protected:
     {
 #ifdef DEEPEP_MEGAMOE_ROCE
         auto base = addr_.bGlobal;
+#ifdef DEEPEP_EP32_NATIVE
+        const uint32_t tile = weightN / 256U;
 #ifdef DEEPEP_EP32_N256
-        if (panel_) {
+        CheckPanelTile(weightN, cols);
+        if (depth_ == CompactL1::stages) {
             auto* w = base + weightN * (config_.k / 2U);
-            if (config_.k == 5120U) block_.op.template Compact<20>(w, panel_, weightN / 256U, block_.params);
-            else block_.op.template Compact<9>(w, panel_, weightN / 256U, block_.params);
+            if (config_.k == 5120U) block_.op.template Compact<20>(w, panel_, tile, block_.params);
+            else block_.op.template Compact<9>(w, panel_, tile, block_.params);
             return;
         }
-        base += (weightN / 256U) * 256U * (config_.k / 2U);
+        base += tile * 256U * (config_.k / 2U);
         weightN %= 256U;
 #endif
-#ifdef DEEPEP_EP32_NATIVE
         // The N256 base already selects the column block. Plain NZ still uses its full K32 pitch.
         const uint32_t pitch = tla::get<1>(block_.params.layoutPrologueB.originShape());
         if (!C::IS_SHARED && cols == 256U && weightN % 256U == 0U && weightN + cols <= pitch &&
             pitch % 16U == 0U && (pitch - 256U) / 2U <= 65535U && config_.k >= 128U && config_.k % 128U == 0U &&
             (reinterpret_cast<uint64_t>(base) & 31U) == 0U) {
             const auto plan = MakeA8W4KPlan(rows, cols, config_.m < 256U);
-            block_.op.StreamNativeW4(base + weightN * 16U, config_.k, pitch, plan.kb, bypassWeight_);
+            block_.op.StreamNativeW4(base + weightN * 16U, config_.k, pitch, plan.kb, bypassWeight_, tile,
+                                     block_.params);
             return;
         }
 #endif

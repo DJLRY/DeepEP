@@ -200,10 +200,13 @@ public:
 #ifdef DEEPEP_EP32_N256
     using CompactL1 = MegaMoeImpl::GmmKernel::CompactL1;
     bool compact = false;
+    bool panelScale = false;
     AscendC::LocalTensor<ElementA> compactA[6];
     AscendC::LocalTensor<ElementB> compactB[6];
     AscendC::LocalTensor<ElementMxScaleA> compactSA[2];
     AscendC::LocalTensor<ElementMxScaleB> compactSB[2];
+#else
+    static constexpr bool panelScale = false;
 #endif
     /// Construct
     CATLASS_DEVICE
@@ -569,31 +572,31 @@ public:
             auto aBuffer = l1ATensorList[l1AListId];
             auto bBuffer = l1BTensorList[l1BListId];
             auto saBuffer = l1MxScaleATensorList[l1MxScaleAListId];
-            auto sbBuffer = l1MxScaleBTensorList[l1MxScaleBListId];
+            auto sbBuffer = l1MxScaleBTensorList[panelScale ? l1BListId : l1MxScaleBListId];
             const uint32_t kL1Actual = Min(kb, kBlockActual - kOffset);
             const uint32_t aStart = kOffset / ka * ka;
             const uint32_t aActual = Min(ka, kBlockActual - aStart);
-            // Scale buffers have their own lifetime: neither A nor B window release
-            // permits overwriting scales that are still used by this 4096-K window.
+            // Activation and raw weight scales retain their independent, possibly longer K window.
             const uint32_t scaleStart = kOffset / l1ScaleTileK * l1ScaleTileK;
             const uint32_t scaleActual = Min(l1ScaleTileK, kBlockActual - scaleStart);
             const uint32_t scaleCount = CeilDiv<MX_BASEK_FACTOR>(scaleActual) * 2U;
             auto scaleLayoutA =
                 tla::MakeMxScaleLayout<ElementMxScaleA, LayoutTagL1MxScaleA, false>(mL1Actual, scaleCount);
-            auto scaleLayoutB =
-                tla::MakeMxScaleLayout<ElementMxScaleB, LayoutTagL1MxScaleB, true>(scaleCount, nL1Actual);
+            const uint32_t bCount = panelScale ? kL1Actual / MX_SCALE_GROUP_NUM : scaleCount;
+            auto scaleLayoutB = tla::MakeMxScaleLayout<ElementMxScaleB, LayoutTagL1MxScaleB, true>(bCount, nL1Actual);
             if (kOffset == scaleStart) {
                 AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1MxScaleAListId]);
                 auto tensorL1MxScaleA =
                     tla::MakeTensor(saBuffer, scaleLayoutA, Arch::PositionL1{});
-                auto tensorL1MxScaleB =
-                    tla::MakeTensor(sbBuffer, scaleLayoutB, Arch::PositionL1{});
                 auto tileScaleA = GetTile(tensorMxScaleA, tla::MakeCoord(0, scaleStart / MX_SCALE_GROUP_NUM),
                                           tla::MakeShape(mBlockActual, scaleCount));
-                auto tileScaleB = GetTile(tensorMxScaleB, tla::MakeCoord(scaleStart / MX_SCALE_GROUP_NUM, 0),
-                                          tla::MakeShape(scaleCount, nBlockActual));
                 copyGmToL1MxScaleA(tensorL1MxScaleA, tileScaleA);
-                copyGmToL1MxScaleB(tensorL1MxScaleB, tileScaleB);
+                if (!panelScale) {
+                    auto sb = tla::MakeTensor(sbBuffer, scaleLayoutB, Arch::PositionL1{});
+                    auto tile = GetTile(tensorMxScaleB, tla::MakeCoord(scaleStart / MX_SCALE_GROUP_NUM, 0),
+                                        tla::MakeShape(scaleCount, nBlockActual));
+                    copyGmToL1MxScaleB(sb, tile);
+                }
             }
             auto tensorL1A =
                 tla::MakeTensor(aBuffer,
@@ -661,8 +664,9 @@ public:
                     GetTile(tensorL1B, tla::MakeCoord(kL0Idx * L0_TILE_K, 0), tla::MakeShape(kL0Actual, nL1Actual));
 
                 // Locate the current tile of matrix mxScaleB on L1
+                const uint32_t bOffset = (panelScale ? 0U : l0kOffset) + kL0Idx * L0_TILE_K;
                 auto tensorTileL1MxScaleB =
-                    GetTile(tensorL1MxScaleB, tla::MakeCoord((l0kOffset + kL0Idx * L0_TILE_K) / MX_SCALE_GROUP_NUM, 0),
+                    GetTile(tensorL1MxScaleB, tla::MakeCoord(bOffset / MX_SCALE_GROUP_NUM, 0),
                             tla::MakeShape(CeilDiv<MX_SCALE_GROUP_NUM>(kL0Actual), nL1Actual));
 
                 // Wait for mmad finished
