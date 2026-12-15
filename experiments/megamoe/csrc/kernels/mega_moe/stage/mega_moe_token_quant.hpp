@@ -170,25 +170,29 @@ __aicore__ inline void PackFp8LocalTokens(const WorkRange& range, uint32_t hidde
 #ifdef DEEPEP_EP32_NATIVE
 __aicore__ inline void PackSenderLane(const Params& params, uint32_t lane, uint32_t address)
 {
-    if (lane >= HIERARCHICAL_DISPATCH_QPS) return;
+    if (lane >= HIERARCHICAL_DISPATCH_QPS || lane >= params.tilingData->bs) return;
     LocalTensor<uint8_t> rows(TPosition::VECCALC, address, NATIVE_LANE_BYTES);
     GlobalTensor<uint8_t> x, scale, dense, packets;
-    x.SetGlobalBuffer(params.aGmAddr + lane * 5120U);
-    scale.SetGlobalBuffer(params.inputScaleGmAddr + lane * 160U);
-    dense.SetGlobalBuffer(params.peermemInfo.quantTokenScalePtr + lane * 5280U);
-    packets.SetGlobalBuffer(params.peermemInfo.dispatchPacketPtr + lane * NATIVE_ROW);
-    // Strides are gaps in 32 B blocks. Each sender owns tokens lane + 16*i.
+    x.SetGlobalBuffer(params.aGmAddr);
+    scale.SetGlobalBuffer(params.inputScaleGmAddr);
+    dense.SetGlobalBuffer(params.peermemInfo.quantTokenScalePtr);
+    packets.SetGlobalBuffer(params.peermemInfo.dispatchPacketPtr);
+    // Strides are gaps in 32 B blocks. Reuse the same six-row UB only after each batch retires.
     constexpr uint16_t row = NATIVE_ROW / 32U, data = 5120U / 32U, sf = 160U / 32U;
-    DataCopy(rows, x, DataCopyParams{6U, data, 15U * data, row - data});
-    DataCopy(rows[5120U], scale, DataCopyParams{6U, sf, 15U * sf, row - sf});
-    SyncFuncStatic<HardEvent::MTE2_MTE3, SYNC_EVENT_ID5>();
-    DataCopy(dense, rows, DataCopyParams{6U, data + sf, row - data - sf, 15U * (data + sf)});
-    SyncFuncStatic<HardEvent::MTE3_V, SYNC_EVENT_ID5>();
-    asc_vf_call<PackSixRowsVF>(reinterpret_cast<__ubuf__ uint32_t*>(rows.GetPhyAddr()),
-                                params.tilingData->hierarchicalSequence);
-    SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID5>();
-    DataCopy(packets, rows, DataCopyParams{6U, row, 0U, 15U * row});
-    SyncFuncStatic<HardEvent::MTE3_MTE2, SYNC_EVENT_ID5>();
+    for (uint32_t first = lane; first < params.tilingData->bs; first += 16U * NATIVE_LANE_ROWS) {
+        const uint32_t left = (params.tilingData->bs - first + 15U) / 16U;
+        const uint16_t count = left < NATIVE_LANE_ROWS ? left : NATIVE_LANE_ROWS;
+        DataCopy(rows, x[first * 5120U], DataCopyParams{count, data, 15U * data, row - data});
+        DataCopy(rows[5120U], scale[first * 160U], DataCopyParams{count, sf, 15U * sf, row - sf});
+        SyncFuncStatic<HardEvent::MTE2_MTE3, SYNC_EVENT_ID5>();
+        DataCopy(dense[first * 5280U], rows, DataCopyParams{count, data + sf, row - data - sf, 15U * (data + sf)});
+        SyncFuncStatic<HardEvent::MTE3_V, SYNC_EVENT_ID5>();
+        asc_vf_call<PackLaneRowsVF>(reinterpret_cast<__ubuf__ uint32_t*>(rows.GetPhyAddr()),
+                                    params.tilingData->hierarchicalSequence, count);
+        SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID5>();
+        DataCopy(packets[first * NATIVE_ROW], rows, DataCopyParams{count, row, 0U, 15U * row});
+        SyncFuncStatic<HardEvent::MTE3_MTE2, SYNC_EVENT_ID5>();
+    }
 }
 #endif
 

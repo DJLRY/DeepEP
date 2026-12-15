@@ -5,11 +5,12 @@
 
 namespace MegaMoeImpl {
 #ifdef DEEPEP_EP32_NATIVE
-constexpr uint32_t NATIVE_LANE_BYTES = 6U * NATIVE_ROW;
+constexpr uint32_t NATIVE_LANE_ROWS = 6U;
+constexpr uint32_t NATIVE_LANE_BYTES = NATIVE_LANE_ROWS * NATIVE_ROW;
 
 // Expand each dense row in place, high addresses first. Each 480 B payload
 // becomes two vectors with seven spare words and a publication word.
-__simd_vf__ inline void PackSixRowsVF(__ubuf__ uint32_t* rows, uint32_t sequence)
+__simd_vf__ inline void PackLaneRowsVF(__ubuf__ uint32_t* rows, uint32_t sequence, uint16_t count)
 {
     using namespace AscendC::Reg;
     constexpr uint32_t lanes = AscendC::GetVecLen() / sizeof(uint32_t);
@@ -23,7 +24,7 @@ __simd_vf__ inline void PackSixRowsVF(__ubuf__ uint32_t* rows, uint32_t sequence
     Compares<int32_t, AscendC::CMPMODE::EQ>(last, index, static_cast<int32_t>(lanes - 1U), all);
     RegTensor<uint32_t> tail, v;
     Duplicate<uint32_t, MaskMergeMode::ZEROING>(tail, sequence, last);
-    for (uint16_t i = 0; i < 6; ++i) {
+    for (uint16_t i = 0; i < count; ++i) {
         auto* row = rows + i * (NATIVE_ROW / 4U);
         for (uint16_t j = 0; j < 11; ++j) {
             const uint32_t p = 10U - j;

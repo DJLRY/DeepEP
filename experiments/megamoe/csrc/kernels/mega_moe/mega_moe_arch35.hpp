@@ -598,7 +598,11 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::SendAndQuantBuffInit()
     auto fits = [=](const SendMaskBufferConfig& mask) __aicore__ {
         return NATIVE_LANE_BYTES <= clearBytes + mask.bufferCount * mask.bufferBytes;
     };
-    if (NativeMain96(t) && params_.inputScaleGmAddr && xOutTensorSize == 5280U &&
+    const bool supported = (t->moeExpertPerRank == 13U && t->topK == 6U) ||
+                           (t->moeExpertPerRank == 4U && t->topK == 3U);
+    if (supported && t->h == 5120U && t->hiddenDim == 4608U && t->bs && t->bs <= 256U &&
+        t->aicNum == 28U && t->sharedExpertNum == 1U && t->sharedFp8 && t->bf16Decode && UseEarlyClosure(t) &&
+        params_.inputScaleGmAddr && xOutTensorSize == 5280U &&
         fits(t->sendMaskConfigForCoreWithExtraExpert) && fits(t->sendMaskConfigForCoreWithoutExtraExpert)) {
         quantScratch_.laneBuffer = mxTempTensorAddr;
         clearBytes = NATIVE_LANE_BYTES;
@@ -1231,7 +1235,8 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
     QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, TopkWeightsType, TopkWeightsPrefetch>(
         quantJob, commonConfig_, params_, quantProcessConfig_, quantScratch_);
 #if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_EP32_N256)
-    if (g_coreType == AIV && quantScratch_.laneBuffer && HierarchicalDispatchLane(quantJob.jobIndex) < 16U)
+    if (g_coreType == AIV && quantScratch_.laneBuffer && HierarchicalDispatchLane(quantJob.jobIndex) < 16U &&
+        HierarchicalDispatchLane(quantJob.jobIndex) < commonConfig_.tokenNum)
         ++timer_.native[AscendTimerDevice::Sender];
 #endif
 #ifdef DEEPEP_MEGAMOE_ROCE

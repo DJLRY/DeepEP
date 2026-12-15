@@ -165,9 +165,9 @@ def check(args, group, buffers, cases, log, stream, timer):
                         regular = np.count_nonzero(stats) - eligible
                         assert hits["w4_contiguous"] == (18 * 40 + 20 * 18) * regular, report
                         assert not hits["w4_pitched"], report
-                    assert hits["input_barriers"] == int((e, bs) != (416, 96)), report
+                    assert not hits["input_barriers"] and hits["senders"] == min(bs, 16), report
                     if e == 416 and bs == 96:
-                        assert hits["senders"] == hits["forwarders"] == 16, report
+                        assert hits["forwarders"] == 16, report
                         if mode == "dense":
                             assert hits["helper_slices"] == 8, report
                 other = log.get(f"{e}/{torch.int32}/{bs}/{mode}")

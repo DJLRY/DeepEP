@@ -232,6 +232,7 @@ __aicore__ inline void NativeDispatch(uint32_t job, const MoeStageCommonConfig& 
     const uint32_t host = c.rankId / 16U, local = c.rankId % 16U, paired = HierarchicalGateway(c.rankId);
     if (lane < 16U) {
         const bool notice = lane != local && !UseEarlyClosure(p.tilingData);
+        if (!notice && lane >= c.tokenNum) return;
         auto* full = LoadNativeRail(c, p, cfg, ub);
         if (notice) PostNativeNotice(c, p, ub, full, lane);
         SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID2>();
