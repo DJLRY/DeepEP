@@ -108,6 +108,9 @@ struct ExpertWeightTensorListAddrs {
 };
 
 struct Params {
+#if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_EP32_NATIVE)
+    DEEPEP_MEGAMOE_TIMER_DEVICE* probe = nullptr;
+#endif
     GM_ADDR aGmAddr;
     GM_ADDR inputScaleGmAddr = nullptr;  // 非空表示已经量化的 FP8 输入。
     GM_ADDR expertIdxGmAddr;

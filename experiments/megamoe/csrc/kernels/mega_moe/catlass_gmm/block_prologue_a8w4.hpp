@@ -324,7 +324,11 @@ public:
             const uint32_t steps = (k - first >= 512U) ? 2U : 1U;
             if (scalePanel && !half) {
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(scaleEvent);
-                AscendC::DataCopy(codes, scales[first * 4U], steps * (header & 256U ? 512U : 1024U));
+                const uint32_t bytes = steps * (header & 256U ? 512U : 1024U);
+                AscendC::DataCopy(codes, scales[first * 4U], bytes);
+#ifdef DEEPEP_MEGAMOE_TIMER
+                if (timer) timer->native[AscendTimerDevice::ReadBytes] += bytes;
+#endif
             }
 #endif
             for (uint32_t offset = 0; offset < count; offset += 128U) {
@@ -337,6 +341,12 @@ public:
 #ifdef DEEPEP_EP32_N256
             if (scalePanel) {
                 // DecodeNz acquired the B slot and fenced MTE2, including the preceding code load.
+#ifdef DEEPEP_MEGAMOE_TIMER
+                if (timer) {
+                    ++timer->native[AscendTimerDevice::RegularWindows];
+                    timer->native[AscendTimerDevice::CodeBytes] += count * (header & 256U ? 2U : 4U);
+                }
+#endif
                 if (!half) {
                     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(scaleEvent);
                     auto* src = reinterpret_cast<__ubuf__ uint8_t*>(codes.GetPhyAddr());

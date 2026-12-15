@@ -113,6 +113,7 @@ class A8W4MatmulPipeline {
     GM_ADDR panel_ = nullptr;
 #ifdef DEEPEP_MEGAMOE_TIMER
     AscendTimerDevice* projectionTimer_ = nullptr;
+    bool hasPanel_ = false;
 #endif
     __aicore__ inline void SelectPanel(GM_ADDR panel, bool compact)
     {
@@ -194,7 +195,8 @@ public:
                              (config.k == 5120U || addr.activationToGmm2Flag);
         SelectPanel(eligible ? addr.panel : nullptr, compact);
 #ifdef DEEPEP_MEGAMOE_TIMER
-        projectionTimer_ = addr.timer;
+        projectionTimer_ = Next::IS_SHARED ? nullptr : addr.timer;
+        hasPanel_ = addr.panel != nullptr;
 #endif
 #endif
 #ifdef DEEPEP_EP32_NATIVE
@@ -271,9 +273,12 @@ protected:
         const bool direct = block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB,
                                    config_.m < 256U, credit, sequence);
 #if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_EP32_N256)
-        if (projectionTimer_ && depth_ == CompactL1::stages) {
+        if (projectionTimer_) {
             using T = AscendTimerDevice;
-            ++projectionTimer_->native[config_.k == 2304U ? T::DownGm : direct ? T::UpUb : T::UpGm];
+            if (depth_ == CompactL1::stages)
+                ++projectionTimer_->native[config_.k == 2304U ? T::DownGm : direct ? T::UpUb : T::UpGm];
+            else
+                ++projectionTimer_->native[panel_ ? T::PanelTiles : hasPanel_ ? T::UnsupportedTile : T::NoPanel];
         }
 #endif
         return direct;

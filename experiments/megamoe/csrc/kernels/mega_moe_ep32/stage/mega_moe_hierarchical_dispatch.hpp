@@ -376,6 +376,9 @@ __aicore__ inline void FinishHierarchicalDispatch(const AivJobContext& job, cons
             RoceCheckWait(state, gateway, nullptr, RoceWaitKind::Commit, fullMask, readyMask);
         }
     } while (readyMask != fullMask);
+#if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_EP32_NATIVE)
+    params.probe->MarkNative(AscendTimerDevice::TailsReady);
+#endif
     SyncFuncStatic<HardEvent::S_MTE2, MEGAMOE_ROCE_EVENT_ID>();
     const uint32_t firstRank = HierarchicalHost(common.rankId) * HIERARCHICAL_RANKS_PER_HOST;
     const uint32_t slot = common.rankId - firstRank;

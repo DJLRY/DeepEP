@@ -12,7 +12,9 @@ from check_ep32_replay import DeviceCase, StoreGroup, SymmBuffer, WORLD, _extens
 from deep_ep_experimental.megamoe import renew_ep32_epoch
 from deep_ep_experimental.megamoe.performance import read_kernel_samples
 from deep_ep_experimental.megamoe.reference import error_metrics, make_weights, native_stair
-from deep_ep_experimental.megamoe.timer.protocol import COUNTERS_PER_CORE, DYNAMIC_NAMES, FIXED_NAMES, MAX_DYNAMIC_ITER
+from deep_ep_experimental.megamoe.timer.protocol import (
+    COUNTERS_PER_CORE, DYNAMIC_NAMES, FIXED_NAMES, MAX_DYNAMIC_ITER, WAVE_ID_OFFSET, WAVE_ID_PER_CORE,
+)
 
 BATCHES = {416: (6, 24, 48, 72, 95, 96, 97, 120, 127, 144, 256), 128: (5, 20, 40, 60, 80, 96, 100, 120, 127, 256)}
 
@@ -101,7 +103,39 @@ def native_hits(timer):
              "w4_contiguous", "w4_pitched", "input_barriers", "scale_windows", "scale_bytes")
     start = 2 * (len(FIXED_NAMES) + len(DYNAMIC_NAMES) * MAX_DYNAMIC_ITER)
     cores = timer[:84 * COUNTERS_PER_CORE].view(84, -1)
-    return dict(zip(names, cores[:, start:start + len(names)].cpu().numpy().sum(0).tolist()))
+    result = dict(zip(names, cores[:, start:start + len(names)].cpu().numpy().sum(0).tolist()))
+    waves = timer[WAVE_ID_OFFSET:].view(-1, WAVE_ID_PER_CORE)
+    extra = waves[:84, start // 2:].cpu().numpy().copy().view("<u4")
+    counters = ("regular_windows", "code_bytes", "read_bytes", "panel_tiles", "no_panel", "unsupported_tile")
+    result.update(zip(counters, extra[:, :6].sum(0).tolist()))
+    # Device cycles relative to this rank's first core. A post is not a receive completion.
+    origin = int(cores[:, 0].cpu().numpy().min()) & 0xffffffff
+    events = ("reset", "broadcast", "notice_post", "payload_post", "tails_seen", "counts_ready")
+    result["cycles"] = {name: {int(i): (int(col[i]) - origin) & 0xffffffff for i in np.flatnonzero(col)}
+                        for name, col in zip(events, extra[:, 6:].T)}
+    return result
+
+
+def check_panels(hits, rows, mode="dense"):
+    if rows.max() > 256:
+        return  # One expert may span multiple scheduled problems.
+    active = np.count_nonzero(rows)
+    raw = mode == "fallback"
+    compact = (rows >= 33) & (rows <= 48) & (not raw)
+    eligible = np.count_nonzero(compact)
+    regular = active - eligible
+    wide = mode == "wide"  # Only the first expert's up projection is widened.
+    extra = 18 * 20 * 512 if wide else 0
+    assert hits["up_ub"] + hits["up_gm"] == 18 * eligible and hits["down_gm"] == 20 * eligible, hits
+    assert hits["scale_windows"] == 56 * eligible, hits
+    assert hits["scale_bytes"] == 276480 * eligible + (extra if compact[0] else 0), hits
+    assert hits["w4_contiguous"] == 1080 * regular and not hits["w4_pitched"], hits
+    assert hits["no_panel"] == 38 * regular * raw and not hits["unsupported_tile"], hits
+    assert hits["panel_tiles"] == 38 * regular * (not raw), hits
+    windows = 280 * regular + 260 * np.count_nonzero(rows > 128)
+    assert hits["regular_windows"] == (0 if raw else windows), hits
+    total = 276480 * regular + (0 if compact[0] else extra)
+    assert hits["read_bytes"] == hits["code_bytes"] == (0 if raw else total), hits
 
 
 def change_panel(cases, mode, saved):
@@ -156,15 +190,10 @@ def check(args, group, buffers, cases, log, stream, timer):
                               **error_metrics(actual, expected))
                 if timer is not None:
                     hits = report["hits"] = native_hits(timer)
-                    if stats.max() <= 256:
-                        eligible = np.count_nonzero((stats >= 33) & (stats <= 48))
-                        assert hits["up_ub"] + hits["up_gm"] == 18 * eligible, report
-                        assert hits["down_gm"] == 20 * eligible, report
-                        assert hits["scale_windows"] == (18 * 2 + 20) * eligible, report
-                        assert hits["scale_bytes"] == (18 * 20 + 20 * 9) * 512 * eligible, report
-                        regular = np.count_nonzero(stats) - eligible
-                        assert hits["w4_contiguous"] == (18 * 40 + 20 * 18) * regular, report
-                        assert not hits["w4_pitched"], report
+                    check_panels(hits, stats)
+                    events = hits["cycles"]
+                    assert len(events["reset"]) == 16 and len(events["broadcast"]) == 1, report
+                    assert set(events["notice_post"]) == {3 * i + 1 for i in range(16) if i != rank % 16}, report
                     assert not hits["input_barriers"] and hits["senders"] == min(bs, 16), report
                     if e == 416 and bs == 96:
                         assert hits["forwarders"] == 16, report
@@ -230,6 +259,11 @@ def check(args, group, buffers, cases, log, stream, timer):
                 assert torch.isfinite(native.y[:bs]).all() and torch.equal(
                     native.y[:bs].view(torch.int16), ref.y[:bs].view(torch.int16)), (key, repeat)
                 log[key] = repeat
+            if timer is not None and mode in panel_modes and dtype == torch.int32:
+                native.forward(bs, timer=timer)
+                hits = log[key + "/panels"] = native_hits(timer)
+                check_panels(hits, stats, mode)
+                assert torch.equal(native.y[:bs].view(torch.int16), ref.y[:bs].view(torch.int16)), key
             log["last_pass"] = log.pop("pending")
     memory(log, "updated")
     graph.replay()  # destroy must wait for the last queued replay
@@ -253,7 +287,7 @@ def profile(group, banks, bs, stream, path):
         banks[i % 40].forward(bs, stats=False)
     stream.synchronize()
 
-    maxima, accepted = [], []
+    maxima, accepted, slow_ranks = [], [], []
     for attempt in range(3):
         first = len(maxima)
         directory = path / f"bs{bs}-{attempt}"
@@ -291,7 +325,9 @@ def profile(group, banks, bs, stream, path):
                    error_us=((ticks[first:, 1].cpu().numpy() - targets) / 1000).tolist())
         (directory / "raw.json").write_text(json.dumps(raw))
         # Keep any slow kernel released on time. Resume from the first late gate, including its layer index.
-        prefix = aligned_prefix(group.all_gather(raw, "samples"))
+        ranks = group.all_gather(raw, "samples")
+        prefix = aligned_prefix(ranks)
+        slow_ranks.extend(np.argmax([r["us"] for r in ranks], axis=0)[:len(prefix)].tolist())
         accepted.append(len(prefix))
         maxima.extend(prefix)
         if len(maxima) == 160:
@@ -300,7 +336,7 @@ def profile(group, banks, bs, stream, path):
             assert torch.isfinite(last).all() and torch.equal(last.view(torch.int16), banks[0].y[:bs].view(torch.int16))
             return dict(us=maxima, mean=float(times.mean()), p50=float(np.median(times)),
                         p95=float(np.percentile(times, 95)), maximum=max(maxima), slowest=int(times.argmax()),
-                        output=golden.digest(last.view(torch.int16).cpu().numpy()),
+                        output=golden.digest(last.view(torch.int16).cpu().numpy()), slow_ranks=slow_ranks,
                         means80=times.reshape(2, 80).mean(axis=1).tolist(),
                         means40=times.reshape(4, 40).mean(axis=1).tolist(), accepted=accepted,
                         over_ms=np.flatnonzero(times > 1000).tolist(), over_sec=np.flatnonzero(times > 1e6).tolist())

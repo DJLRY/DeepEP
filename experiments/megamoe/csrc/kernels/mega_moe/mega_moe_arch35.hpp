@@ -332,6 +332,9 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::Init(
     GM_ADDR expertTokenNumsOut, GM_ADDR workspaceGM, MegaMoeTilingData* tilingData, GM_ADDR tilingGM, GM_ADDR timerGM)
 {
     timer_.Init(timerGM);
+#if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_EP32_NATIVE)
+    params_.probe = &timer_;
+#endif
     k_ = tilingData->h;
     worldSize_ = tilingData->epWorldSize;
     moeExpertPerRank_ = tilingData->moeExpertPerRank;
@@ -1255,6 +1258,9 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
             if (lane < 16U) {
                 ResetSyncStatus<TopkWeightsPrefetch>({lane, 16U}, params_, resetBatchElementCount_, resetTensor_);
                 SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID2>();
+#ifdef DEEPEP_MEGAMOE_TIMER
+                timer_.MarkNative(AscendTimerDevice::ResetReady);
+#endif
             }
             AdvanceInputEpochLocally(sync, aivJob_);
             if (lane < 16U) {
@@ -1270,6 +1276,9 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
                                        RoceWaitKind::LocalReadiness);
                 }
                 PublishHierarchicalLocalSignal(params_, HierarchicalSignal::MetaReady);
+#ifdef DEEPEP_MEGAMOE_TIMER
+                timer_.MarkNative(AscendTimerDevice::BroadcastReady);
+#endif
                 SyncFuncStatic<HardEvent::S_MTE2, SYNC_EVENT_ID2>();
             } else if (GetSubBlockIdx() == 0U || aivJob_.jobIndex == COUNT_JOB) {
                 // Gate all local broadcasters and writers of reset workspace flags.
@@ -1359,6 +1368,9 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
             PipeBarrier<PIPE_ALL>();
             DispatchBuffInit();
             PrepareMoeExpertTokenCountTable<true>(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
+#if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_EP32_NATIVE)
+            timer_.MarkNative(AscendTimerDevice::CountsReady);
+#endif
         }
     }
     if (sharedExpertNum_ > 0 && !params_.tilingData->bf16Decode &&

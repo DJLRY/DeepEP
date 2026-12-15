@@ -11,8 +11,14 @@ class DEEPEP_MEGAMOE_TIMER_DEVICE {
 public:
 #if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_EP32_NATIVE)
     enum NativeCounter { UpUb, UpGm, DownGm, Sender, Forwarder, Helper, LocalFirst,
-                         W4Contiguous, W4Pitched, InputBarriers, ScaleWindows, ScaleBytes, NativeCount };
+                         W4Contiguous, W4Pitched, InputBarriers, ScaleWindows, ScaleBytes,
+                         RegularWindows, CodeBytes, ReadBytes, PanelTiles, NoPanel, UnsupportedTile,
+                         ResetReady, BroadcastReady, NoticePosted, PayloadPosted, TailsReady, CountsReady, NativeCount };
     uint32_t native[NativeCount]{};
+    __aicore__ inline void MarkNative(NativeCounter event)
+    {
+        if (Enabled() && !native[event]) native[event] = static_cast<uint32_t>(AscendC::GetSystemCycle());
+    }
 #endif
     __aicore__ inline void Init(GM_ADDR timerAddr)
     {
@@ -219,8 +225,13 @@ public:
 #if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_EP32_NATIVE)
         // Use the existing per-core alignment padding only in diagnostic builds.
         using namespace DEEPEP_MEGAMOE_TIMER_NAMESPACE;
-        static_assert(N_TIMING_COUNTER_PER_CORE + NativeCount <= N_TIMING_COUNTER_PER_CORE_ALIGN);
-        for (int i = 0; i < NativeCount; ++i) WriteValue(BufferIndex(N_TIMING_ITEM_PER_CORE) + i, native[i]);
+        static_assert(N_TIMING_COUNTER_PER_CORE + RegularWindows <= N_TIMING_COUNTER_PER_CORE_ALIGN);
+        for (int i = 0; i < RegularWindows; ++i) WriteValue(BufferIndex(N_TIMING_ITEM_PER_CORE) + i, native[i]);
+        // Preserve the original counters. Pack the extra 32-bit values in the six unused wave slots.
+        static_assert(NativeCount - RegularWindows == 2 * (WAVE_ID_PER_CORE_ALIGN - N_TIMING_ITEM_PER_CORE));
+        for (int i = RegularWindows; i < NativeCount; i += 2)
+            WriteWave(N_TIMING_ITEM_PER_CORE + (i - RegularWindows) / 2,
+                      native[i] | (static_cast<uint64_t>(native[i + 1]) << 32U));
 #endif
     }
 

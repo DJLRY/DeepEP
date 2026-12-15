@@ -204,13 +204,17 @@ fp8_fp4_mega_moe(y, routed.l1, routed.l2, buf, shared.l1, shared.l2, activation_
 
 `check --sweep` 在容量 256 验证 BS1～256 的 int32 稠密和 int64 分散掩码，每 rank 主模型 534 项、草稿 532 项。21 个性能档按实际 BS 生成输入并交叉验证两种位宽，其他档取 BS256 前缀。显式 `--bs` 始终按实际 BS 生成，默认捕获首档。关闭 timer 时，独立生成的稠密档额外验证无统计变体。BS96 另测专家行数边界。图回放覆盖换槽、续期及面板从 2 位到 4 位、失效和恢复，扫描默认捕获 BS24、60、96，可用 `--graph-bs` 指定。
 
-用 `DEEPEP_MEGAMOE_TIMER=ON` 单独构建诊断版。检查 `report.json` 的普通 NZ 跨距与 N256 连续搬运块数、输入会合次数、压缩 scale 窗口和读取字节数，以及每个紧凑专家的 18 个 GMM1 和 20 个 GMM2 tile。正式扫描与性能测量使用关闭 timer 的同版构建。对照、候选、诊断版各用独立 JIT 缓存，每版先冷启动，再复用缓存运行，核对两端模块路径和 `prologue_sha256`。
+用 `DEEPEP_MEGAMOE_TIMER=ON` 单独构建诊断版。查看 `report.json` 中的 `hits`。常规 N256 的 `regular_windows`、`code_bytes`、`read_bytes` 分别统计 B 窗、有效码字字节和 DMA 请求字节（不含头部），`panel_tiles`、`no_panel`、`unsupported_tile` 记录 AIC 的来源。紧凑路径沿用 `scale_windows` 和 `scale_bytes`。每个完整专家有 18 个 GMM1 和 20 个 GMM2 tile。
+
+`cycles` 以本 rank 最早的核起点为零，按核记录复位完成、广播许可、非配对通知和首个有效 payload 提交、队尾观测及 count 完成。提交时间和接收可见时间分别解读。正式扫描与性能测量关闭 timer，按 `slow_ranks` 查每轮最慢 rank。对照、候选、诊断版各用独立 JIT 缓存，先冷启动，再复用缓存运行，核对两端模块路径和 `prologue_sha256`。
 
 ```bash
 fp8=experiments/megamoe/scripts/check_native_fp8.py
 "${launch[@]}" "$fp8" check --model main --capacity 96 --bs 96 --out "$CASE/main-cap96"
 "${launch[@]}" "$fp8" check --model main --bs 48 69 70 72 95 96 97 120 --graph-bs 24 96 --out "$CASE/main-boundary"
-"${launch[@]}" "$fp8" check --model draft --bs 40 42 43 60 80 --graph-bs 24 60 --out "$CASE/draft-boundary"
+"${launch[@]}" "$fp8" check --model draft --bs 40 42 43 60 80 96 --graph-bs 24 60 --out "$CASE/draft-boundary"
+"${launch[@]}" "$fp8" check --bs 1 15 16 17 95 96 97 127 128 129 255 256 --graph-bs 24 60 96 --out "$CASE/lanes"
+DEEPEP_EP32_CAPTURE_ON_CALLER=1 "${launch[@]}" "$fp8" check --bs 24 60 96 --graph-bs 24 60 96 --out "$CASE/replay"
 python "$fp8" golden --bs 96 --out "$CASE/stair"
 "${launch[@]}" "$fp8" check --bs 96 --golden "$CASE/stair" --out "$CASE/fp8"
 DEEPEP_EP32_CAPTURE_ON_CALLER=1 "${launch[@]}" "$fp8" check --sweep --out "$CASE/caller"

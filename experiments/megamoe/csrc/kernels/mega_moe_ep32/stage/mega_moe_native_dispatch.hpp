@@ -164,11 +164,17 @@ __aicore__ inline void SendNativeLane(const MoeStageCommonConfig& c, const Param
             const uint32_t offset = (lane + 16U * i) * NATIVE_ROW;
             RocePutBytes(mem.relayPayloadPtr + offset, mem.dispatchPacketPtr + offset,
                          i == last ? NATIVE_ROW - 4U : NATIVE_ROW, paired, roce, lane + 1U);
+#ifdef DEEPEP_MEGAMOE_TIMER
+            p.probe->MarkNative(AscendTimerDevice::PayloadPosted);
+#endif
         }
     }
     const uint32_t bytes = ((need & ~priority) & (1U << last)) ? NATIVE_ROW : 4U;
     const uint32_t offset = (lane + 16U * last + 1U) * NATIVE_ROW - bytes;
     RocePutBytes(mem.relayPayloadPtr + offset, mem.dispatchPacketPtr + offset, bytes, paired, roce, lane + 1U);
+#ifdef DEEPEP_MEGAMOE_TIMER
+    if (bytes == NATIVE_ROW) p.probe->MarkNative(AscendTimerDevice::PayloadPosted);
+#endif
     LocalTensor<uint8_t> row(TPosition::VECCALC, p.tilingData->routeStripeUbOffset, NATIVE_ROW);
     for (uint32_t i = 0; i < count; ++i) {
         if (!local[i]) continue;
@@ -223,6 +229,9 @@ __aicore__ inline void PostNativeNotice(const MoeStageCommonConfig& c, const Par
     DataCopy(staging, packet, words);
     SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID2>();
     RocePutBytes(notices + (local + 1U) * 512U - words * 4U, src, words * 4U, peer, roce, lane + 1U);
+#ifdef DEEPEP_MEGAMOE_TIMER
+    p.probe->MarkNative(AscendTimerDevice::NoticePosted);
+#endif
 }
 
 __aicore__ inline void NativeDispatch(uint32_t job, const MoeStageCommonConfig& c, const Params& p,
