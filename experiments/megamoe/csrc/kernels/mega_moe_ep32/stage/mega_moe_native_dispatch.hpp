@@ -177,10 +177,68 @@ __aicore__ inline void SendNativeLane(const MoeStageCommonConfig& c, const Param
     }
 }
 
+// HNS indexes SQ/CQ by (peer, qp). Only the gateway shares a peer with payload and combine.
+__aicore__ inline bool NativeNoticeOwner(uint32_t job, const Params& p, uint32_t rank)
+{
+    return job < 32U && !(job & 1U) && job / 2U != rank % 16U && UseEarlyClosure(p.tilingData);
+}
+
+__aicore__ inline GM_ADDR LoadNativeRail(const MoeStageCommonConfig& c, const Params& p, const SendMaskConfig& cfg,
+                                         SendMaskScratch& ub)
+{
+    auto* full = p.peermemInfo.railTopkIdsRecvPtr + HierarchicalHost(c.rankId) * cfg.railTopkIdsSlotBytes;
+    GlobalTensor<int32_t> rail;
+    rail.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(full));
+    LoadRailTopkIdsBatch(cfg, ub, rail, 0, c.tokenNum * c.topK);
+    return full;
+}
+
+__aicore__ inline void PostNativeNotice(const MoeStageCommonConfig& c, const Params& p, SendMaskScratch& ub,
+                                        GM_ADDR full, uint32_t lane)
+{
+    const uint32_t local = c.rankId % 16U, peer = HierarchicalGateway(c.rankId) / 16U * 16U + lane;
+    const uint32_t experts = c.moeExpertPerRank, items = c.tokenNum * c.topK;
+    const uint32_t stride = CalcRailTopkIdsSlotDataBytes(p.tilingData->numMaxTokensPerRank, c.topK);
+    const auto& mem = p.peermemInfo;
+    auto* notices = mem.gatherPtr + 32U * stride;
+    auto* roce = HierarchicalRoceScratch(p);
+    auto packet = ub.topkIndexTensor;
+    asc_vf_call<SparseRoutesVF>(reinterpret_cast<__ubuf__ uint32_t*>(ub.topkIdsTensor.GetPhyAddr()),
+        reinterpret_cast<__ubuf__ int32_t*>(packet.GetPhyAddr()),
+        reinterpret_cast<__ubuf__ int32_t*>(ub.sendCntAccTensor.GetPhyAddr()), items, peer * experts, experts);
+    SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID2>();
+    const uint32_t hits = ub.sendCntAccTensor.GetValue(0);
+    if (hits > 126U) {
+        const uint32_t bytes = CalcRailTopkIdsSlotDataBytes(c.tokenNum, c.topK);
+        RocePutBytes(mem.gatherPtr + c.rankId * stride, full, bytes, peer, roce, lane + 1U);
+    }
+    const uint32_t words = hits <= 30U || hits > 126U ? 32U : 128U;
+    packet.SetValue(words - 2U, hits);
+    packet.SetValue(words - 1U, static_cast<int32_t>(p.tilingData->hierarchicalSequence));
+    GlobalTensor<int32_t> staging;
+    auto* src = notices + (17U + lane) * 512U - words * 4U;
+    staging.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(src));
+    SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID2>();
+    SyncFuncStatic<HardEvent::S_MTE3, SYNC_EVENT_ID2>();
+    DataCopy(staging, packet, words);
+    SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID2>();
+    RocePutBytes(notices + (local + 1U) * 512U - words * 4U, src, words * 4U, peer, roce, lane + 1U);
+}
+
 __aicore__ inline void NativeDispatch(uint32_t job, const MoeStageCommonConfig& c, const Params& p,
                                       GM_ADDR* peers, const SendMaskConfig& cfg, SendMaskScratch& ub)
 {
+    const uint32_t lane = HierarchicalDispatchLane(job);
     const uint32_t host = c.rankId / 16U, local = c.rankId % 16U, paired = HierarchicalGateway(c.rankId);
+    if (lane < 16U) {
+        const bool notice = lane != local && !UseEarlyClosure(p.tilingData);
+        auto* full = LoadNativeRail(c, p, cfg, ub);
+        if (notice) PostNativeNotice(c, p, ub, full, lane);
+        SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID2>();
+        SendNativeLane(c, p, peers, ub.topkIdsTensor, lane);
+        if (notice) RoceFinishOutstanding((1U - host) * 16U + lane, HierarchicalRoceScratch(p), lane + 1U);
+        return;
+    }
     const uint32_t experts = c.moeExpertPerRank, items = c.tokenNum * c.topK;
     const uint32_t bytes = CalcRailTopkIdsSlotDataBytes(c.tokenNum, c.topK);
     const uint32_t stride = CalcRailTopkIdsSlotDataBytes(p.tilingData->numMaxTokensPerRank, c.topK);
@@ -188,39 +246,6 @@ __aicore__ inline void NativeDispatch(uint32_t job, const MoeStageCommonConfig& 
     auto* full = mem.railTopkIdsRecvPtr + host * cfg.railTopkIdsSlotBytes;
     auto* notices = mem.gatherPtr + 32U * stride;  // 16 incoming + 16 stable SQ sources
     const uint32_t seq = p.tilingData->hierarchicalSequence;
-    const uint32_t lane = HierarchicalDispatchLane(job);
-    auto* roce = HierarchicalRoceScratch(p);
-    if (lane < 16U) {
-        const uint32_t peer = (1U - host) * 16U + lane;
-        GlobalTensor<int32_t> rail;
-        rail.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(full));
-        LoadRailTopkIdsBatch(cfg, ub, rail, 0, items);
-        if (peer != paired) {
-            auto packet = ub.topkIndexTensor;
-            asc_vf_call<SparseRoutesVF>(reinterpret_cast<__ubuf__ uint32_t*>(ub.topkIdsTensor.GetPhyAddr()),
-                reinterpret_cast<__ubuf__ int32_t*>(packet.GetPhyAddr()),
-                reinterpret_cast<__ubuf__ int32_t*>(ub.sendCntAccTensor.GetPhyAddr()), items, peer * experts, experts);
-            SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID2>();
-            const uint32_t hits = ub.sendCntAccTensor.GetValue(0);
-            if (hits > 126U)
-                RocePutBytes(mem.gatherPtr + c.rankId * stride, full, bytes, peer, roce, lane + 1U);
-            const uint32_t words = hits <= 30U || hits > 126U ? 32U : 128U;
-            packet.SetValue(words - 2U, hits);
-            packet.SetValue(words - 1U, static_cast<int32_t>(seq));
-            GlobalTensor<int32_t> staging;
-            auto* src = notices + (17U + lane) * 512U - words * 4U;
-            staging.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(src));
-            SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID2>();
-            SyncFuncStatic<HardEvent::S_MTE3, SYNC_EVENT_ID2>();
-            DataCopy(staging, packet, words);
-            SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID2>();
-            RocePutBytes(notices + (local + 1U) * 512U - words * 4U, src, words * 4U, peer, roce, lane + 1U);
-        }
-        SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID2>();
-        SendNativeLane(c, p, peers, ub.topkIdsTensor, lane);
-        if (peer != paired) RoceFinishOutstanding(peer, roce, lane + 1U);
-        return;
-    }
     // G20 AIV1 builds the transposed count table. Eight AIV0s fan out two local copies each.
     if ((job & 1U) == 0U && job < 16U) {
         const uint64_t offset = mem.gatherPtr - mem.rankSyncInWorldPtr + c.rankId * stride;
@@ -266,4 +291,7 @@ __aicore__ inline void NativeDispatch(uint32_t job, const MoeStageCommonConfig& 
     if (source == paired) StoreCompactPlan(c, p, ub.topkIdsTensor);
     PublishRailExpertCounts(c, peers, cfg, ub, c.rankId * experts, experts, source,
                             ((seq >> p.tilingData->arena.domainBits) & 127U) | 128U);
+    // The notice and full-table sources are stable GM. Overlap SQ retirement with local relay.
+    if (NativeNoticeOwner(job, p, c.rankId))
+        RoceFinishOutstanding((1U - host) * 16U + job / 2U, HierarchicalRoceScratch(p), job / 2U + 1U);
 }

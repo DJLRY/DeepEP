@@ -1237,6 +1237,12 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
 #ifdef DEEPEP_MEGAMOE_ROCE
 #ifdef DEEPEP_EP32_NATIVE
     if constexpr (g_coreType == AIV) {
+        // The packer has already released LocalRailPacked. Do not wait for payload or workspace resets.
+        if (NativeNoticeOwner(aivJob_.jobIndex, params_, rankId_)) {
+            WaitHierarchicalLocalSignal(params_, HierarchicalSignal::LocalRailPacked);
+            auto* full = LoadNativeRail(commonConfig_, params_, sendMaskConfig_, sendMaskScratch_);
+            PostNativeNotice(commonConfig_, params_, sendMaskScratch_, full, aivJob_.jobIndex / 2U);
+        }
         if (quantScratch_.laneBuffer) {
             // Only senders own rows and reset shards. Their first local epoch increment certifies both.
             const uint32_t lane = HierarchicalDispatchLane(aivJob_.jobIndex);

@@ -10,9 +10,10 @@
 
 namespace MegaMoeImpl {
 
-// QP0 belongs to SHMEM. Native AIV1 owns QP(group+1) across both phases:
+// QP0 belongs to SHMEM. For the paired peer, native AIV1 owns QP(group+1) across both phases:
 // groups 0..15 send input and groups 0..27 return partials. Ordinary EP32
 // retains its own dispatch and combine assignment.
+// Non-paired HNS notices use the same index on distinct peers, owned by AIV0.
 // Explicit qpIndex arguments refer to the caller's exclusive owner in this phase.
 constexpr uint32_t MEGAMOE_ROCE_QP_INDEX = 1U;
 constexpr uint32_t MEGAMOE_ROCE_EVENT_ID = 7U;
